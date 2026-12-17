@@ -4,6 +4,7 @@ mod capture;
 mod config;
 mod hotkey;
 mod logging;
+mod overlay;
 mod platform;
 mod tray;
 
@@ -13,11 +14,10 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Instant;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
-use tracing::{error, info, warn};
+use tracing::{error, info, trace, warn};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -25,6 +25,7 @@ use winit::window::WindowId;
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
+use crate::overlay::{OverlayControl, OverlaySession};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -45,6 +46,7 @@ struct App {
     config_dir: PathBuf,
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
+    overlay: Option<OverlaySession>,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
 }
@@ -57,6 +59,7 @@ impl App {
             config_dir,
             hotkeys: None,
             tray: None,
+            overlay: None,
             exit_action: ExitAction::Quit,
             fatal_error: None,
         }
@@ -109,37 +112,41 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Hotkey(HotkeyAction::Capture) | AppEvent::Tray(TrayAction::Capture) => {
+                if self.overlay.is_some() {
+                    return;
+                }
                 if !platform::ensure_screen_capture_permission(true) {
                     warn!("screen recording permission not granted");
                     return;
                 }
 
-                let started = Instant::now();
-                match capture::capture_all() {
-                    Ok(monitors) => {
-                        info!(
-                            count = monitors.len(),
-                            elapsed_ms = started.elapsed().as_millis(),
-                            "captured monitors"
-                        );
-                        for m in &monitors {
-                            info!(
-                                id = m.id,
-                                x = m.x,
-                                y = m.y,
-                                width = m.width,
-                                height = m.height,
-                                scale_factor = m.scale_factor,
-                                pixel_width = m.pixel_width,
-                                pixel_height = m.pixel_height,
-                                bytes = m.rgba.len(),
-                                "monitor"
-                            );
-                        }
-                    }
+                trace!("capturing monitors");
+                let monitors = match capture::capture_all() {
+                    Ok(monitors) => monitors,
                     Err(err) => {
                         error!("failed to capture screen: {err:#}");
+                        return;
                     }
+                };
+                trace!(count = monitors.len(), "captured monitors");
+                for m in &monitors {
+                    trace!(
+                        id = m.id,
+                        x = m.x,
+                        y = m.y,
+                        width = m.width,
+                        height = m.height,
+                        scale_factor = m.scale_factor,
+                        pixel_width = m.pixel_width,
+                        pixel_height = m.pixel_height,
+                        bytes = m.rgba.len(),
+                        "monitor"
+                    );
+                }
+
+                match OverlaySession::open(event_loop, monitors) {
+                    Ok(session) => self.overlay = Some(session),
+                    Err(err) => error!("failed to open overlay: {err:#}"),
                 }
             }
             AppEvent::Tray(TrayAction::OpenSaveDir) => {
@@ -162,11 +169,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::Tray(TrayAction::Restart) => {
                 self.exit_action = ExitAction::Restart;
+                self.overlay = None;
                 self.hotkeys = None;
                 self.tray = None;
                 event_loop.exit();
             }
             AppEvent::Tray(TrayAction::Quit) => {
+                self.overlay = None;
                 self.hotkeys = None;
                 self.tray = None;
                 event_loop.exit();
@@ -174,7 +183,14 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        if overlay.handle_window_event(event_loop, id, &event) == OverlayControl::Close {
+            self.overlay = None;
+        }
+    }
 }
 
 fn install_panic_hook() {

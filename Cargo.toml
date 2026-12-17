@@ -8,7 +8,11 @@ description = "Lightweight cross-platform screenshot utility"
 anyhow = "1"
 dirs = "7"
 documented = "0.10"
+egui = "0.38"
+egui-wgpu = { version = "0.38", features = ["winit"] }
+egui-winit = "0.38"
 global-hotkey = "0.11"
+pollster = "1"
 rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 sys-locale = "0.3"
@@ -22,7 +26,7 @@ winit = "0.30"
 xcap = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFString", "CFURL", "CFUserNotification"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
