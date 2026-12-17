@@ -25,7 +25,7 @@ use winit::window::WindowId;
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{OverlayControl, OverlaySession};
+use crate::overlay::{OverlayAction, OverlaySession};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -187,8 +187,24 @@ impl ApplicationHandler<AppEvent> for App {
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
-        if overlay.handle_window_event(event_loop, id, &event) == OverlayControl::Close {
-            self.overlay = None;
+        match overlay.handle_window_event(event_loop, id, &event) {
+            OverlayAction::Continue => {}
+            OverlayAction::Cancel => {
+                self.overlay = None;
+            }
+            OverlayAction::Complete {
+                kind,
+                monitor,
+                region,
+            } => {
+                self.overlay = None;
+                info!(
+                    ?kind,
+                    monitor_id = monitor.id,
+                    ?region,
+                    "selection completed"
+                );
+            }
         }
     }
 }

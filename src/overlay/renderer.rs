@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use egui::{TextureId, TexturesDelta, Ui, ViewportId};
+use egui::{Rect, TextureId, TexturesDelta, Ui, ViewportId};
 use egui_wgpu::wgpu;
 use egui_wgpu::winit::Painter;
 use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup};
@@ -20,6 +20,8 @@ struct OverlaySurface {
     viewport_id: ViewportId,
     egui_state: egui_winit::State,
     texture_id: TextureId,
+    pixel_size: (u32, u32),
+    monitor: Option<CapturedMonitor>,
     window: Arc<Window>,
 }
 
@@ -73,6 +75,7 @@ impl OverlayRenderer {
                 painter.max_texture_side(),
             );
             let texture_id = upload_screenshot_texture(&painter, &monitor)?;
+            let pixel_size = (monitor.pixel_width, monitor.pixel_height);
 
             surfaces.insert(
                 window.id(),
@@ -80,6 +83,8 @@ impl OverlayRenderer {
                     viewport_id,
                     egui_state,
                     texture_id,
+                    pixel_size,
+                    monitor: Some(monitor),
                     window,
                 },
             );
@@ -97,6 +102,16 @@ impl OverlayRenderer {
 
     pub(super) fn contains(&self, window_id: WindowId) -> bool {
         self.surfaces.contains_key(&window_id)
+    }
+
+    pub(super) fn pixel_size(&self, window_id: WindowId) -> Option<(u32, u32)> {
+        self.surfaces.get(&window_id).map(|s| s.pixel_size)
+    }
+
+    pub(super) fn take_monitor(&mut self, window_id: WindowId) -> Option<CapturedMonitor> {
+        self.surfaces
+            .get_mut(&window_id)
+            .and_then(|s| s.monitor.take())
     }
 
     pub(super) fn focus(&self, window_id: WindowId, force: bool) {
@@ -139,28 +154,30 @@ impl OverlayRenderer {
     pub(super) fn render_all(
         &mut self,
         event_loop: &ActiveEventLoop,
-        mut draw_ui: impl FnMut(&mut Ui, TextureId),
+        mut draw_ui: impl FnMut(&mut Ui, TextureId, (u32, u32)),
     ) {
         let ids: Vec<WindowId> = self.surfaces.keys().copied().collect();
         for id in ids {
-            self.render(id, event_loop, &mut draw_ui);
+            let _ = self.render(id, event_loop, |ui, tex, px| draw_ui(ui, tex, px));
         }
     }
 
-    pub(super) fn render(
+    pub(super) fn render<R>(
         &mut self,
         window_id: WindowId,
         event_loop: &ActiveEventLoop,
-        mut draw_ui: impl FnMut(&mut Ui, TextureId),
-    ) {
-        let Some(surface) = self.surfaces.get_mut(&window_id) else {
-            return;
-        };
+        mut draw_ui: impl FnMut(&mut Ui, TextureId, (u32, u32)) -> R,
+    ) -> Option<(R, Rect)> {
+        let surface = self.surfaces.get_mut(&window_id)?;
 
         let texture_id = surface.texture_id;
+        let pixel_size = surface.pixel_size;
         let raw_input = surface.egui_state.take_egui_input(&surface.window);
+        let mut result = None;
+        let mut bounds = Rect::NOTHING;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            draw_ui(ui, texture_id);
+            bounds = ui.max_rect();
+            result = Some(draw_ui(ui, texture_id, pixel_size));
         });
 
         surface.egui_state.handle_platform_output_with_event_loop(
@@ -168,6 +185,11 @@ impl OverlayRenderer {
             event_loop,
             full_output.platform_output,
         );
+
+        let needs_repaint = full_output
+            .viewport_output
+            .get(&surface.viewport_id)
+            .is_some_and(|o| o.repaint_delay.is_zero());
 
         let paint_jobs = self
             .egui_ctx
@@ -182,6 +204,11 @@ impl OverlayRenderer {
             Vec::new(),
             &surface.window,
         );
+        if needs_repaint {
+            surface.window.request_redraw();
+        }
+
+        result.map(|r| (r, bounds))
     }
 }
 
