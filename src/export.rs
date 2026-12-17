@@ -1,0 +1,205 @@
+use std::borrow::Cow;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use arboard::{Clipboard, ImageData};
+use chrono::Local;
+use image::codecs::jpeg::JpegEncoder;
+use image::{ColorType, ExtendedColorType, ImageEncoder};
+
+use crate::capture::CapturedMonitor;
+use crate::config::ImageFormat;
+use crate::overlay::PixelRect;
+
+const JPEG_QUALITY: u8 = 90;
+
+pub struct CroppedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn crop(monitor: &CapturedMonitor, region: PixelRect) -> Result<CroppedImage> {
+    if region.width == 0 || region.height == 0 {
+        bail!("cannot crop an empty region");
+    }
+    let end_x = region
+        .x
+        .checked_add(region.width)
+        .context("crop region x overflow")?;
+    let end_y = region
+        .y
+        .checked_add(region.height)
+        .context("crop region y overflow")?;
+    if end_x > monitor.pixel_width || end_y > monitor.pixel_height {
+        bail!(
+            "crop region {:?} exceeds monitor {}x{}",
+            region,
+            monitor.pixel_width,
+            monitor.pixel_height
+        );
+    }
+
+    let expected_len = monitor.pixel_width as usize * monitor.pixel_height as usize * 4;
+    if monitor.rgba.len() != expected_len {
+        bail!(
+            "monitor buffer size {} does not match {}x{} RGBA",
+            monitor.rgba.len(),
+            monitor.pixel_width,
+            monitor.pixel_height
+        );
+    }
+
+    let src_stride = monitor.pixel_width as usize * 4;
+    let dst_stride = region.width as usize * 4;
+    let x_byte = region.x as usize * 4;
+    let mut rgba = Vec::with_capacity(dst_stride * region.height as usize);
+    for row in region.y..end_y {
+        let start = row as usize * src_stride + x_byte;
+        rgba.extend_from_slice(&monitor.rgba[start..start + dst_stride]);
+    }
+
+    Ok(CroppedImage {
+        width: region.width,
+        height: region.height,
+        rgba,
+    })
+}
+
+pub fn copy_to_clipboard(image: &CroppedImage) -> Result<()> {
+    let mut clipboard = Clipboard::new().context("failed to access system clipboard")?;
+    clipboard
+        .set_image(ImageData {
+            width: image.width as usize,
+            height: image.height as usize,
+            bytes: Cow::Borrowed(&image.rgba),
+        })
+        .context("failed to copy screenshot to clipboard")
+}
+
+pub fn save_to_dir(image: &CroppedImage, dir: &Path, format: ImageFormat) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create screenshots folder {}", dir.display()))?;
+
+    let stem = Local::now().format("takeit_%Y-%m-%d_%H-%M-%S").to_string();
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpg => "jpg",
+    };
+    let path = unique_output_path(dir, &stem, ext);
+    write_image(image, &path, format)?;
+    Ok(path)
+}
+
+fn write_image(image: &CroppedImage, path: &Path, format: ImageFormat) -> Result<()> {
+    match format {
+        ImageFormat::Png => {
+            image::save_buffer_with_format(
+                path,
+                &image.rgba,
+                image.width,
+                image.height,
+                ColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .with_context(|| format!("failed to save PNG {}", path.display()))?;
+        }
+        ImageFormat::Jpg => {
+            let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
+            for px in image.rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            let file = File::create(path)
+                .with_context(|| format!("failed to create JPEG {}", path.display()))?;
+            let mut writer = BufWriter::new(file);
+            JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
+                .write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
+                .with_context(|| format!("failed to encode JPEG {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let candidate = dir.join(format!("{stem}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 1u32.. {
+        let candidate = dir.join(format!("{stem}_{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_monitor() -> CapturedMonitor {
+        // 4x3 image where each pixel encodes [x, y, 100, 255].
+        let mut rgba = Vec::with_capacity(4 * 3 * 4);
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x, y, 100, 255]);
+            }
+        }
+        CapturedMonitor {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 3,
+            scale_factor: 1.0,
+            pixel_width: 4,
+            pixel_height: 3,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn crop_extracts_exact_subregion() {
+        let monitor = sample_monitor();
+        let cropped = crop(
+            &monitor,
+            PixelRect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(cropped.width, 2);
+        assert_eq!(cropped.height, 2);
+        assert_eq!(
+            cropped.rgba,
+            vec![
+                1, 1, 100, 255, 2, 1, 100, 255, // row 1
+                1, 2, 100, 255, 2, 2, 100, 255, // row 2
+            ]
+        );
+    }
+
+    #[test]
+    fn crop_rejects_out_of_bounds_region() {
+        let monitor = sample_monitor();
+        assert!(
+            crop(
+                &monitor,
+                PixelRect {
+                    x: 3,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+            )
+            .is_err()
+        );
+    }
+}

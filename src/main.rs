@@ -2,6 +2,7 @@
 
 mod capture;
 mod config;
+mod export;
 mod hotkey;
 mod logging;
 mod overlay;
@@ -25,7 +26,7 @@ use winit::window::WindowId;
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{OverlayAction, OverlaySession};
+use crate::overlay::{CompleteKind, OverlayAction, OverlaySession};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -198,12 +199,35 @@ impl ApplicationHandler<AppEvent> for App {
                 region,
             } => {
                 self.overlay = None;
-                info!(
-                    ?kind,
-                    monitor_id = monitor.id,
-                    ?region,
-                    "selection completed"
-                );
+                let image = match export::crop(&monitor, region) {
+                    Ok(image) => image,
+                    Err(err) => {
+                        error!("failed to crop screenshot: {err:#}");
+                        return;
+                    }
+                };
+                match kind {
+                    CompleteKind::Copy => match export::copy_to_clipboard(&image) {
+                        Ok(()) => info!(
+                            width = image.width,
+                            height = image.height,
+                            "copied screenshot to clipboard"
+                        ),
+                        Err(err) => error!("failed to copy screenshot: {err:#}"),
+                    },
+                    CompleteKind::Save => {
+                        match export::save_to_dir(&image, &self.config.save_dir, self.config.format)
+                        {
+                            Ok(path) => info!(
+                                path = %path.display(),
+                                width = image.width,
+                                height = image.height,
+                                "saved screenshot"
+                            ),
+                            Err(err) => error!("failed to save screenshot: {err:#}"),
+                        }
+                    }
+                }
             }
         }
     }

@@ -6,12 +6,15 @@ description = "Lightweight cross-platform screenshot utility"
 
 [dependencies]
 anyhow = "1"
+arboard = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "7"
 documented = "0.10"
 egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38", features = ["winit"] }
 egui-winit = "0.38"
 global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pollster = "1"
 rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
