@@ -1,7 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,12 +12,36 @@ pub enum ImageFormat {
     Jpg,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub hotkey: String,
     pub save_dir: PathBuf,
     pub format: ImageFormat,
+    pub log_level: LogLevel,
 }
 
 impl Default for Config {
@@ -26,6 +50,7 @@ impl Default for Config {
             hotkey: default_hotkey().to_string(),
             save_dir: dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")),
             format: ImageFormat::default(),
+            log_level: LogLevel::default(),
         }
     }
 }
@@ -52,9 +77,25 @@ impl Config {
 
         let content = fs::read_to_string(&path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let config = toml::from_str(&content)
-            .with_context(|| format!("failed to parse config {}", path.display()))?;
+        let config =
+            toml::from_str(&content).map_err(|err| format_parse_error(&path, &content, &err))?;
         Ok((config, dir))
+    }
+}
+
+fn format_parse_error(path: &Path, content: &str, err: &toml::de::Error) -> Error {
+    let message = err.message().replace('\n', "; ");
+    match err.span() {
+        Some(span) => {
+            let offset = span.start.min(content.len().saturating_sub(1));
+            let line = content.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            anyhow!("invalid config {}:{line}: {message}", path.display())
+        }
+        None => anyhow!("invalid config {}: {message}", path.display()),
     }
 }
 

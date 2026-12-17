@@ -1,16 +1,18 @@
 mod config;
+mod logging;
 mod platform;
 mod tray;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
+use tracing::{error, info};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::config::Config;
+use crate::config::{Config, LogLevel};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -23,6 +25,7 @@ struct App {
     config: Config,
     config_dir: PathBuf,
     tray: Option<Tray>,
+    fatal_error: Option<Error>,
 }
 
 impl App {
@@ -32,6 +35,7 @@ impl App {
             config,
             config_dir,
             tray: None,
+            fatal_error: None,
         }
     }
 }
@@ -47,7 +51,7 @@ impl ApplicationHandler<AppEvent> for App {
         }) {
             Ok(tray) => self.tray = Some(tray),
             Err(err) => {
-                eprintln!("failed to initialize tray: {err:#}");
+                self.fatal_error = Some(err.context("failed to initialize tray"));
                 event_loop.exit();
             }
         }
@@ -56,11 +60,11 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Tray(TrayAction::Capture) => {
-                println!("capture triggered: {:?}", self.config);
+                info!(config = ?self.config, "capture triggered");
             }
             AppEvent::Tray(TrayAction::OpenConfigDir) => {
                 if let Err(err) = platform::open_dir(&self.config_dir) {
-                    eprintln!("failed to open config folder: {err:#}");
+                    error!("failed to open config folder: {err:#}");
                 }
             }
             AppEvent::Tray(TrayAction::Quit) => {
@@ -73,8 +77,25 @@ impl ApplicationHandler<AppEvent> for App {
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
 }
 
-fn main() -> Result<()> {
-    let (config, config_dir) = Config::load().context("failed to load config")?;
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let message = info.to_string();
+        error!("panic: {message}");
+        notify_fatal(&message);
+    }));
+}
+
+fn notify_fatal(detail: &str) {
+    let message = match platform::log_dir() {
+        Ok(dir) => format!("{detail}\n\nLogs: {}", dir.display()),
+        Err(_) => detail.to_string(),
+    };
+    platform::show_error("TakeIt Error", &message);
+}
+
+fn run(config: Config, config_dir: PathBuf) -> Result<()> {
     let mut builder = EventLoop::<AppEvent>::with_user_event();
 
     #[cfg(target_os = "macos")]
@@ -93,5 +114,40 @@ fn main() -> Result<()> {
     event_loop
         .run_app(&mut app)
         .context("event loop exited with error")?;
+    if let Some(err) = app.fatal_error {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    install_panic_hook();
+
+    let (config, config_dir) = match Config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            let guard = logging::init(LogLevel::default()).ok();
+            error!("{err:#}");
+            drop(guard);
+            notify_fatal(&format!("{err:#}"));
+            return Err(err);
+        }
+    };
+
+    let guard = match logging::init(config.log_level) {
+        Ok(guard) => guard,
+        Err(err) => {
+            notify_fatal(&format!("{err:#}"));
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = run(config, config_dir) {
+        error!("{err:#}");
+        drop(guard);
+        notify_fatal(&format!("{err:#}"));
+        return Err(err);
+    }
+
     Ok(())
 }
