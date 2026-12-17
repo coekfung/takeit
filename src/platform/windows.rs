@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Window, WindowAttributes, WindowLevel};
+use winit::window::{Window, WindowAttributes, WindowLevel};
 
 pub fn log_dir() -> Result<PathBuf> {
     let local_data = dirs::data_local_dir().context("failed to determine local data directory")?;
@@ -53,7 +53,6 @@ pub fn configure_overlay_attributes(
     attrs
         .with_position(PhysicalPosition::new(x, y))
         .with_inner_size(PhysicalSize::new(width, height))
-        .with_cursor(CursorIcon::Crosshair)
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_skip_taskbar(true)
         .with_drag_and_drop(false)

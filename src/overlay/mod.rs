@@ -1,8 +1,10 @@
+mod fade;
 mod renderer;
 mod selection;
 mod ui;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use egui::Rect;
@@ -10,9 +12,10 @@ use tracing::trace;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{WindowAttributes, WindowId};
+use winit::window::{CursorIcon, WindowAttributes, WindowId};
 
 use crate::capture::CapturedMonitor;
+use crate::overlay::fade::Fade;
 use crate::overlay::renderer::OverlayRenderer;
 pub use crate::overlay::selection::PixelRect;
 use crate::overlay::selection::SelectionState;
@@ -44,6 +47,7 @@ struct ActiveSelection {
 pub struct OverlaySession {
     renderer: OverlayRenderer,
     active: Option<ActiveSelection>,
+    fade: Fade,
 }
 
 #[cfg(target_os = "macos")]
@@ -67,7 +71,8 @@ impl OverlaySession {
                 .with_title("TakeIt")
                 .with_decorations(false)
                 .with_resizable(false)
-                .with_visible(false);
+                .with_visible(false)
+                .with_cursor(CursorIcon::Crosshair);
             let attrs = platform::configure_overlay_attributes(
                 base,
                 monitor.x,
@@ -93,24 +98,29 @@ impl OverlaySession {
         let mut renderer = OverlayRenderer::new(event_loop, &windows, monitors)?;
         let render_initial = |renderer: &mut OverlayRenderer| {
             renderer.render_all(event_loop, |ui, texture_id, pixel_size| {
-                ui::draw_overlay(ui, texture_id, pixel_size, &mut SelectionState::default());
+                ui::draw_overlay(
+                    ui,
+                    texture_id,
+                    pixel_size,
+                    0.0,
+                    Some(&mut SelectionState::default()),
+                );
             });
         };
         if cfg!(target_os = "macos") {
             // macOS wgpu skips hidden windows as Occluded; show transparent windows first.
             platform::present_overlay_windows(&windows)?;
             render_initial(&mut renderer);
-            for window in &windows {
-                window.request_redraw();
-            }
         } else {
             render_initial(&mut renderer);
             platform::present_overlay_windows(&windows)?;
         }
+        renderer.request_redraw_all();
         trace!("overlay opened");
         Ok(Self {
             renderer,
             active: None,
+            fade: Fade::start_in(Instant::now()),
         })
     }
 
@@ -124,11 +134,29 @@ impl OverlaySession {
             return OverlayAction::Continue;
         }
 
+        if self.fade.is_closing() {
+            match event {
+                WindowEvent::CloseRequested => return OverlayAction::Cancel,
+                WindowEvent::Resized(size) => {
+                    self.renderer.resize(window_id, *size);
+                    self.renderer.request_redraw(window_id);
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    self.renderer.request_redraw(window_id);
+                }
+                WindowEvent::RedrawRequested => {
+                    return self.render_window(event_loop, window_id);
+                }
+                _ => {}
+            }
+            return OverlayAction::Continue;
+        }
+
         match event {
             WindowEvent::CloseRequested => return OverlayAction::Cancel,
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key {
-                    Key::Named(NamedKey::Escape) => return OverlayAction::Cancel,
+                    Key::Named(NamedKey::Escape) => return self.begin_cancel(),
                     Key::Named(NamedKey::Enter)
                         if self
                             .active
@@ -149,7 +177,7 @@ impl OverlaySession {
                     self.renderer.request_redraw(active.window_id);
                     return OverlayAction::Continue;
                 }
-                return OverlayAction::Cancel;
+                return self.begin_cancel();
             }
             WindowEvent::CursorEntered { .. } => {
                 if !self.is_dragging() {
@@ -193,11 +221,37 @@ impl OverlaySession {
             .is_some_and(|a| a.window_id == window_id && a.state.is_dragging())
     }
 
+    fn begin_cancel(&mut self) -> OverlayAction {
+        if self.fade.is_closing() {
+            return OverlayAction::Continue;
+        }
+        if !self.fade.start_out(Instant::now()) {
+            return OverlayAction::Cancel;
+        }
+        self.active = None;
+        self.renderer.reset_cursors();
+        self.renderer.request_redraw_all();
+        OverlayAction::Continue
+    }
+
     fn render_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
     ) -> OverlayAction {
+        let dim_opacity = self.fade.sample(Instant::now());
+        if self.fade.is_closing() {
+            if dim_opacity <= 0.0 {
+                return OverlayAction::Cancel;
+            }
+            self.renderer
+                .render(window_id, event_loop, |ui, texture_id, pixel_size| {
+                    ui::draw_overlay(ui, texture_id, pixel_size, dim_opacity, None)
+                });
+            self.renderer.request_redraw(window_id);
+            return OverlayAction::Continue;
+        }
+
         let mut state = self
             .active
             .take_if(|a| a.window_id == window_id)
@@ -207,7 +261,7 @@ impl OverlaySession {
         let Some((action, bounds)) =
             self.renderer
                 .render(window_id, event_loop, |ui, texture_id, pixel_size| {
-                    ui::draw_overlay(ui, texture_id, pixel_size, &mut state)
+                    ui::draw_overlay(ui, texture_id, pixel_size, dim_opacity, Some(&mut state))
                 })
         else {
             return OverlayAction::Continue;
@@ -224,12 +278,16 @@ impl OverlaySession {
             });
         }
 
-        match action {
+        let outcome = match action {
             None => OverlayAction::Continue,
-            Some(ToolbarAction::Cancel) => OverlayAction::Cancel,
+            Some(ToolbarAction::Cancel) => self.begin_cancel(),
             Some(ToolbarAction::Copy) => self.complete(CompleteKind::Copy),
             Some(ToolbarAction::Save) => self.complete(CompleteKind::Save),
+        };
+        if matches!(outcome, OverlayAction::Continue) && self.fade.is_animating() {
+            self.renderer.request_redraw(window_id);
         }
+        outcome
     }
 
     fn complete(&mut self, kind: CompleteKind) -> OverlayAction {

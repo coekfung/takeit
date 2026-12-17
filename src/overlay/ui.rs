@@ -32,10 +32,12 @@ pub fn draw_overlay(
     ui: &mut Ui,
     texture_id: TextureId,
     pixel_size: (u32, u32),
-    selection: &mut SelectionState,
+    dim_opacity: f32,
+    selection: Option<&mut SelectionState>,
 ) -> Option<ToolbarAction> {
     let bounds = ui.max_rect();
     let painter = ui.painter();
+    let dim_alpha = (f32::from(DIM_ALPHA) * dim_opacity.clamp(0.0, 1.0)).round() as u8;
 
     painter.image(
         texture_id,
@@ -43,6 +45,14 @@ pub fn draw_overlay(
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );
+
+    let Some(selection) = selection else {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+        if dim_alpha > 0 {
+            painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(dim_alpha));
+        }
+        return None;
+    };
 
     let toolbar_id = ui.make_persistent_id("overlay_toolbar");
     let toolbar_rect = selection
@@ -78,7 +88,7 @@ pub fn draw_overlay(
     ui.ctx().set_cursor_icon(selection.cursor_for(hover_pos));
 
     if let Some(sel_rect) = selection.rect() {
-        draw_dim_around(painter, bounds, sel_rect);
+        draw_dim_around(painter, bounds, sel_rect, dim_alpha);
         draw_selection_chrome(painter, sel_rect);
         if let Some(px) = selection.pixel_rect(bounds, pixel_size.0, pixel_size.1) {
             draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
@@ -86,8 +96,8 @@ pub fn draw_overlay(
         if !selection.is_dragging() {
             return show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds);
         }
-    } else {
-        painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(DIM_ALPHA));
+    } else if dim_alpha > 0 {
+        painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(dim_alpha));
     }
 
     None
@@ -190,8 +200,11 @@ fn toolbar_divider(ui: &mut Ui) {
     );
 }
 
-fn draw_dim_around(painter: &egui::Painter, bounds: Rect, sel: Rect) {
-    let dim = Color32::from_black_alpha(DIM_ALPHA);
+fn draw_dim_around(painter: &egui::Painter, bounds: Rect, sel: Rect, dim_alpha: u8) {
+    if dim_alpha == 0 {
+        return;
+    }
+    let dim = Color32::from_black_alpha(dim_alpha);
     if sel.min.y > bounds.min.y {
         painter.rect_filled(
             Rect::from_min_max(bounds.min, pos2(bounds.max.x, sel.min.y)),
@@ -350,7 +363,7 @@ mod tests {
         let mut state = SelectionState::default();
         egui::Context::default()
             .run_ui(input, |ui| {
-                draw_overlay(ui, TextureId::User(1), (800, 600), &mut state);
+                draw_overlay(ui, TextureId::User(1), (800, 600), 1.0, Some(&mut state));
             })
             .drop_without_applying_deltas();
 

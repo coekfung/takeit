@@ -11,7 +11,7 @@ use tracing::trace;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::capture::CapturedMonitor;
 use crate::platform;
@@ -23,6 +23,8 @@ struct OverlaySurface {
     pixel_size: (u32, u32),
     monitor: Option<CapturedMonitor>,
     window: Arc<Window>,
+    #[cfg(target_os = "macos")]
+    cursor_synced: bool,
 }
 
 pub(super) struct OverlayRenderer {
@@ -87,6 +89,8 @@ impl OverlayRenderer {
                     pixel_size,
                     monitor: Some(monitor),
                     window,
+                    #[cfg(target_os = "macos")]
+                    cursor_synced: false,
                 },
             );
         }
@@ -130,14 +134,37 @@ impl OverlayRenderer {
         }
     }
 
+    pub(super) fn request_redraw_all(&self) {
+        for surface in self.surfaces.values() {
+            surface.window.request_redraw();
+        }
+    }
+
+    pub(super) fn reset_cursors(&self) {
+        for surface in self.surfaces.values() {
+            surface.window.set_cursor(CursorIcon::Default);
+        }
+        #[cfg(target_os = "macos")]
+        objc2_app_kit::NSCursor::arrowCursor().set();
+    }
+
     pub(super) fn on_window_event(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
         let Some(surface) = self.surfaces.get_mut(&window_id) else {
             return false;
         };
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Focused(true)) && !surface.egui_state.is_pointer_in_window()
-        {
-            objc2_app_kit::NSCursor::crosshairCursor().set();
+        match event {
+            WindowEvent::Focused(true) if surface.window.has_focus() => {
+                surface.cursor_synced = false;
+                invalidate_cursor_rects(&surface.window);
+                if !surface.egui_state.is_pointer_in_window() {
+                    objc2_app_kit::NSCursor::crosshairCursor().set();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                surface.cursor_synced = false;
+            }
+            _ => {}
         }
         surface
             .egui_state
@@ -210,11 +237,33 @@ impl OverlayRenderer {
             Vec::new(),
             &surface.window,
         );
+        #[cfg(target_os = "macos")]
+        if !surface.cursor_synced
+            && surface.window.has_focus()
+            && surface.egui_state.is_pointer_in_window()
+        {
+            surface.cursor_synced = true;
+            invalidate_cursor_rects(&surface.window);
+        }
         if needs_repaint {
             surface.window.request_redraw();
         }
 
         result.map(|r| (r, bounds))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn invalidate_cursor_rects(window: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+    {
+        let ns_view: &objc2_app_kit::NSView = unsafe { appkit.ns_view.cast().as_ref() };
+        if let Some(ns_window) = ns_view.window() {
+            ns_window.invalidateCursorRectsForView(ns_view);
+        }
     }
 }
 
