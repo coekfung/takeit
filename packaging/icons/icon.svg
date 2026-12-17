@@ -1,19 +1,66 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="512" y1="100" x2="512" y2="924">
+    <path id="tile" d="M 356 100 H 668
+      C 764 100 817 105 868 156 C 919 207 924 260 924 356 V 668
+      C 924 764 919 817 868 868 C 817 919 764 924 668 924 H 356
+      C 260 924 207 919 156 868 C 105 817 100 764 100 668 V 356
+      C 100 260 105 207 156 156 C 207 105 260 100 356 100 Z"/>
+    <clipPath id="rim">
+      <use xlink:href="#tile"/>
+    </clipPath>
+    <path id="frame" fill="none" stroke-linecap="round" d="
+      M 272 408 V 350 C 272 302 302 272 350 272 H 408
+      M 616 272 H 674 C 722 272 752 302 752 350 V 408
+      M 272 616 V 674 C 272 722 302 752 350 752 H 408
+      M 616 752 H 674 C 722 752 752 722 752 674 V 616"/>
+    <rect id="focus" x="432" y="432" width="160" height="160" rx="46"/>
+
+    <linearGradient id="base" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#E5E7EB"/>
+      <stop offset="42%" stop-color="#F8F9FB"/>
+      <stop offset="100%" stop-color="#E6E8ED"/>
     </linearGradient>
+    <linearGradient id="graphite" x1="0" y1="0" x2="0.25" y2="1">
+      <stop offset="0%" stop-color="#484C55"/>
+      <stop offset="39%" stop-color="#23252D"/>
+      <stop offset="67%" stop-color="#343742"/>
+      <stop offset="100%" stop-color="#191A20"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0.25" y1="0" x2="0.61" y2="1">
+      <stop offset="0%" stop-color="#63E1FF"/>
+      <stop offset="48%" stop-color="#009DFF"/>
+      <stop offset="82%" stop-color="#0065FA"/>
+      <stop offset="100%" stop-color="#1EB3FF"/>
+    </linearGradient>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    <filter id="soften" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="3.2"/>
+    </filter>
+    <filter id="polish" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="1"/>
+    </filter>
   </defs>
 
-  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <use xlink:href="#tile" y="10" opacity="0.2" filter="url(#shadow)"/>
+  <use xlink:href="#tile" fill="url(#base)"/>
+  <use xlink:href="#tile" fill="none" stroke="#FFFFFF" stroke-width="16" opacity="0.9"
+    filter="url(#soften)" clip-path="url(#rim)"/>
 
-  <g fill="none" stroke="#1D1D1F" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 282 412 V 310 A 28 28 0 0 1 310 282 H 412"/>
-    <path d="M 612 282 H 714 A 28 28 0 0 1 742 310 V 412"/>
-    <path d="M 282 612 V 714 A 28 28 0 0 0 310 742 H 412"/>
-    <path d="M 612 742 H 714 A 28 28 0 0 0 742 714 V 612"/>
+  <g stroke-width="64">
+    <use xlink:href="#frame" y="13" stroke="#152238" opacity="0.21" filter="url(#shadow)"/>
+    <use xlink:href="#frame" y="6" stroke="#141B27" opacity="0.20" filter="url(#soften)"/>
+    <use xlink:href="#frame" y="2" stroke="#131720"/>
+    <use xlink:href="#frame" stroke="url(#graphite)"/>
+    <use xlink:href="#frame" x="-1" y="-2" stroke="#FFFFFF" stroke-width="57" opacity="0.5" filter="url(#polish)"/>
+    <use xlink:href="#frame" y="1" stroke="url(#graphite)" stroke-width="55" filter="url(#soften)"/>
   </g>
 
-  <rect x="448" y="448" width="128" height="128" rx="34" fill="#1D1D1F"/>
+  <use xlink:href="#focus" y="13" fill="#0077EF" opacity="0.5" filter="url(#shadow)"/>
+  <use xlink:href="#focus" y="6" fill="#0050C0" opacity="0.4" filter="url(#soften)"/>
+  <use xlink:href="#focus" y="3" fill="#0063E4"/>
+  <use xlink:href="#focus" fill="url(#glass)"/>
+  <rect x="435" y="435" width="152" height="152" rx="42" fill="#FFFFFF" opacity="0.9" filter="url(#polish)"/>
+  <rect x="438" y="440" width="149" height="147" rx="39" fill="url(#glass)" filter="url(#soften)"/>
 </svg>
