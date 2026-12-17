@@ -8,6 +8,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 pub enum TrayAction {
     Capture,
     OpenConfigDir,
+    Restart,
     Quit,
 }
 
@@ -19,15 +20,18 @@ impl Tray {
     pub fn new(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Result<Self> {
         let capture = MenuItem::new("Capture", true, None);
         let open_config_dir = MenuItem::new("Open Config Folder", true, None);
+        let restart = MenuItem::new("Restart", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let capture_id = capture.id().clone();
         let open_config_dir_id = open_config_dir.id().clone();
+        let restart_id = restart.id().clone();
         let quit_id = quit.id().clone();
 
         let menu = Menu::with_items(&[
             &capture,
             &open_config_dir,
             &PredefinedMenuItem::separator(),
+            &restart,
             &quit,
         ])
         .context("failed to build tray menu")?;
@@ -37,6 +41,8 @@ impl Tray {
                 TrayAction::Capture
             } else if event.id == open_config_dir_id {
                 TrayAction::OpenConfigDir
+            } else if event.id == restart_id {
+                TrayAction::Restart
             } else if event.id == quit_id {
                 TrayAction::Quit
             } else {

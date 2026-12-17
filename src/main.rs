@@ -3,7 +3,9 @@ mod logging;
 mod platform;
 mod tray;
 
+use std::env;
 use std::path::PathBuf;
+use std::process::Command;
 
 use anyhow::{Context, Error, Result};
 use tracing::{error, info};
@@ -20,11 +22,18 @@ enum AppEvent {
     Tray(TrayAction),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitAction {
+    Quit,
+    Restart,
+}
+
 struct App {
     proxy: EventLoopProxy<AppEvent>,
     config: Config,
     config_dir: PathBuf,
     tray: Option<Tray>,
+    exit_action: ExitAction,
     fatal_error: Option<Error>,
 }
 
@@ -35,6 +44,7 @@ impl App {
             config,
             config_dir,
             tray: None,
+            exit_action: ExitAction::Quit,
             fatal_error: None,
         }
     }
@@ -67,6 +77,11 @@ impl ApplicationHandler<AppEvent> for App {
                     error!("failed to open config folder: {err:#}");
                 }
             }
+            AppEvent::Tray(TrayAction::Restart) => {
+                self.exit_action = ExitAction::Restart;
+                self.tray = None;
+                event_loop.exit();
+            }
             AppEvent::Tray(TrayAction::Quit) => {
                 self.tray = None;
                 event_loop.exit();
@@ -95,7 +110,16 @@ fn notify_fatal(detail: &str) {
     platform::show_error("TakeIt Error", &message);
 }
 
-fn run(config: Config, config_dir: PathBuf) -> Result<()> {
+fn restart_self() -> Result<()> {
+    let exe = env::current_exe().context("failed to determine current executable path")?;
+    Command::new(&exe)
+        .args(env::args_os().skip(1))
+        .spawn()
+        .with_context(|| format!("failed to relaunch {}", exe.display()))?;
+    Ok(())
+}
+
+fn run(config: Config, config_dir: PathBuf) -> Result<ExitAction> {
     let mut builder = EventLoop::<AppEvent>::with_user_event();
 
     #[cfg(target_os = "macos")]
@@ -117,7 +141,7 @@ fn run(config: Config, config_dir: PathBuf) -> Result<()> {
     if let Some(err) = app.fatal_error {
         return Err(err);
     }
-    Ok(())
+    Ok(app.exit_action)
 }
 
 fn main() -> Result<()> {
@@ -142,12 +166,22 @@ fn main() -> Result<()> {
         }
     };
 
-    if let Err(err) = run(config, config_dir) {
-        error!("{err:#}");
-        drop(guard);
-        notify_fatal(&format!("{err:#}"));
-        return Err(err);
+    match run(config, config_dir) {
+        Ok(ExitAction::Quit) => Ok(()),
+        Ok(ExitAction::Restart) => {
+            info!("restarting");
+            drop(guard);
+            if let Err(err) = restart_self() {
+                notify_fatal(&format!("{err:#}"));
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            error!("{err:#}");
+            drop(guard);
+            notify_fatal(&format!("{err:#}"));
+            Err(err)
+        }
     }
-
-    Ok(())
 }
