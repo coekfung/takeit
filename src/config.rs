@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Error, Result, anyhow};
+use documented::DocumentedFields;
 use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item, Table};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,9 +56,10 @@ impl Language {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DocumentedFields)]
 #[serde(default)]
 pub struct HotkeysConfig {
+    /// Trigger screenshot capture
     pub capture: String,
 }
 
@@ -68,13 +71,18 @@ impl Default for HotkeysConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DocumentedFields)]
 #[serde(default)]
 pub struct Config {
+    /// Directory where saved screenshots are stored
     pub save_dir: PathBuf,
+    /// Image format: "png" | "jpg"
     pub format: ImageFormat,
+    /// Log level: "error" | "warn" | "info" | "debug" | "trace"
     pub log_level: LogLevel,
+    /// UI language: "auto" | "en" | "zh"
     pub language: Language,
+    /// Global keyboard shortcuts (set "" to disable)
     pub hotkeys: HotkeysConfig,
 }
 
@@ -103,8 +111,7 @@ impl Config {
             let config = Self::default();
             fs::create_dir_all(&dir)
                 .with_context(|| format!("failed to create config directory {}", dir.display()))?;
-            let raw =
-                toml::to_string_pretty(&config).context("failed to serialize default config")?;
+            let raw = config.render_default()?;
             fs::write(&path, raw)
                 .with_context(|| format!("failed to write default config {}", path.display()))?;
             return Ok((config, dir));
@@ -116,6 +123,51 @@ impl Config {
             toml::from_str(&content).map_err(|err| format_parse_error(&path, &content, &err))?;
         Ok((config, dir))
     }
+
+    fn render_default(&self) -> Result<String> {
+        let raw = toml::to_string_pretty(self).context("failed to serialize default config")?;
+        let mut doc: DocumentMut = raw
+            .parse()
+            .context("failed to parse generated default config")?;
+        attach_docs::<Self>(doc.as_table_mut());
+        if let Some(hotkeys) = doc.get_mut("hotkeys").and_then(Item::as_table_mut) {
+            attach_docs::<HotkeysConfig>(hotkeys);
+        }
+        Ok(doc.to_string())
+    }
+}
+
+fn attach_docs<T: DocumentedFields>(table: &mut Table) {
+    let mut first = true;
+    for (mut key, item) in table.iter_mut() {
+        let Ok(doc) = T::get_field_docs(key.get()) else {
+            continue;
+        };
+        let prefix = format_doc_prefix(doc, !first);
+        first = false;
+        match item {
+            Item::Table(sub) => sub.decor_mut().set_prefix(prefix),
+            _ => key.leaf_decor_mut().set_prefix(prefix),
+        }
+    }
+}
+
+fn format_doc_prefix(doc: &str, leading_newline: bool) -> String {
+    let mut out = String::new();
+    if leading_newline {
+        out.push('\n');
+    }
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push_str("#\n");
+        } else {
+            out.push_str("# ");
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn format_parse_error(path: &Path, content: &str, err: &toml::de::Error) -> Error {
@@ -142,5 +194,18 @@ fn default_capture_hotkey() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "Ctrl+Shift+A"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trips() {
+        let config = Config::default();
+        let rendered = config.render_default().unwrap();
+        let parsed: Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(parsed, config);
     }
 }

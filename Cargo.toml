@@ -7,11 +7,13 @@ description = "Lightweight cross-platform screenshot utility"
 [dependencies]
 anyhow = "1"
 dirs = "7"
+documented = "0.10"
 global-hotkey = "0.11"
 rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 sys-locale = "0.3"
 toml = "1"
+toml_edit = "0.25"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
