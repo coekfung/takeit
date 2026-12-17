@@ -6,6 +6,8 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use windows_sys::Win32::Foundation::TRUE;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
@@ -74,6 +76,16 @@ pub fn configure_overlay_window(
     };
     let hwnd = win32.hwnd.get() as *mut c_void;
     unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            ptr::from_ref(&TRUE).cast(),
+            size_of_val(&TRUE) as u32,
+        );
+        if hr < 0 {
+            tracing::warn!("failed to disable overlay transitions: {hr:#010x}");
+        }
+
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let new_style = ex_style | (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);

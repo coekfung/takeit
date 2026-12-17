@@ -36,6 +36,10 @@ pub(super) struct OverlayRenderer {
 
 impl Drop for OverlayRenderer {
     fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        for surface in self.surfaces.values() {
+            surface.window.set_visible(false);
+        }
         self.textures_delta.clear();
     }
 }
