@@ -68,19 +68,25 @@ impl ApplicationHandler<AppEvent> for App {
 
         let bindings = [(HotkeyAction::Capture, self.config.hotkeys.capture.as_str())];
         let proxy = self.proxy.clone();
-        match Hotkeys::register(&bindings, move |action| {
+        let hotkeys = match Hotkeys::register(&bindings, move |action| {
             let _ = proxy.send_event(AppEvent::Hotkey(action));
         }) {
-            Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+            Ok(hotkeys) => hotkeys,
             Err(err) => {
                 self.fatal_error = Some(err);
                 event_loop.exit();
                 return;
             }
+        };
+
+        let mut shortcuts = Vec::new();
+        if hotkeys.is_registered(HotkeyAction::Capture) {
+            shortcuts.push((TrayAction::Capture, self.config.hotkeys.capture.as_str()));
         }
+        self.hotkeys = Some(hotkeys);
 
         let proxy = self.proxy.clone();
-        match Tray::new(move |action| {
+        match Tray::new(&shortcuts, move |action| {
             let _ = proxy.send_event(AppEvent::Tray(action));
         }) {
             Ok(tray) => self.tray = Some(tray),

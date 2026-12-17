@@ -1,17 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tracing::{info, warn};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     Capture,
 }
 
 pub struct Hotkeys {
     _manager: Option<GlobalHotKeyManager>,
+    registered: HashSet<HotkeyAction>,
 }
 
 impl Hotkeys {
@@ -35,17 +36,22 @@ impl Hotkeys {
             .collect::<Result<_>>()?;
 
         if parsed.is_empty() {
-            return Ok(Self { _manager: None });
+            return Ok(Self {
+                _manager: None,
+                registered: HashSet::new(),
+            });
         }
 
         let manager =
             GlobalHotKeyManager::new().context("failed to initialize global hotkey manager")?;
 
         let mut action_by_id = HashMap::new();
+        let mut registered = HashSet::new();
         for (action, shortcut, hotkey) in parsed {
             match manager.register(hotkey) {
                 Ok(()) => {
                     action_by_id.insert(hotkey.id(), action);
+                    registered.insert(action);
                     info!(?action, hotkey = shortcut, "registered global hotkey");
                 }
                 Err(global_hotkey::Error::AlreadyRegistered(_)) => {
@@ -73,6 +79,11 @@ impl Hotkeys {
 
         Ok(Self {
             _manager: Some(manager),
+            registered,
         })
+    }
+
+    pub fn is_registered(&self, action: HotkeyAction) -> bool {
+        self.registered.contains(&action)
     }
 }

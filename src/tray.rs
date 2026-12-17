@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rust_i18n::t;
+use tracing::warn;
+use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -18,7 +20,10 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Result<Self> {
+    pub fn new(
+        shortcuts: &[(TrayAction, &str)],
+        on_action: impl Fn(TrayAction) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let capture = MenuItem::new(t!("tray.capture"), true, None);
         let open_config_dir = MenuItem::new(t!("tray.open_config_dir"), true, None);
         let restart = MenuItem::new(t!("tray.restart"), true, None);
@@ -36,6 +41,29 @@ impl Tray {
             &quit,
         ])
         .context("failed to build tray menu")?;
+
+        for &(action, shortcut) in shortcuts {
+            let shortcut = shortcut.trim();
+            if shortcut.is_empty() {
+                continue;
+            }
+            let item = match action {
+                TrayAction::Capture => &capture,
+                TrayAction::OpenConfigDir => &open_config_dir,
+                TrayAction::Restart => &restart,
+                TrayAction::Quit => &quit,
+            };
+            match shortcut.parse::<Accelerator>() {
+                Ok(accel) => {
+                    if let Err(err) = item.set_accelerator(Some(accel)) {
+                        warn!(?action, shortcut, "failed to display tray shortcut: {err}");
+                    }
+                }
+                Err(err) => {
+                    warn!(?action, shortcut, "failed to parse tray shortcut: {err}");
+                }
+            }
+        }
 
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let action = if event.id == capture_id {
