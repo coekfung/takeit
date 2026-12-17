@@ -1,5 +1,6 @@
 [tray]
 capture = "Capture"
+open_save_dir = "Open Screenshots Folder"
 open_config_dir = "Open Config Folder"
 restart = "Restart"
 quit = "Quit"
@@ -8,3 +9,5 @@ quit = "Quit"
 error_title = "TakeIt Error"
 logs = "Logs: %{path}"
 ok = "OK"
+permission_title = "Screen Recording Permission Required"
+screen_capture_permission_macos = "TakeIt needs Screen Recording permission to capture screenshots. Enable it in System Settings > Privacy & Security > Screen & System Audio Recording, then restart TakeIt."

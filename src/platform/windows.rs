@@ -36,6 +36,10 @@ pub fn open_dir(path: &Path) -> Result<()> {
     }
 }
 
+pub fn ensure_screen_capture_permission(_notify: bool) -> bool {
+    true
+}
+
 pub fn show_error(title: &str, message: &str) {
     let caption = to_wide(OsStr::new(title));
     let text = to_wide(OsStr::new(message));

@@ -10,6 +10,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Capture,
+    OpenSaveDir,
     OpenConfigDir,
     Restart,
     Quit,
@@ -25,16 +26,19 @@ impl Tray {
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<Self> {
         let capture = MenuItem::new(t!("tray.capture"), true, None);
+        let open_save_dir = MenuItem::new(t!("tray.open_save_dir"), true, None);
         let open_config_dir = MenuItem::new(t!("tray.open_config_dir"), true, None);
         let restart = MenuItem::new(t!("tray.restart"), true, None);
         let quit = MenuItem::new(t!("tray.quit"), true, None);
         let capture_id = capture.id().clone();
+        let open_save_dir_id = open_save_dir.id().clone();
         let open_config_dir_id = open_config_dir.id().clone();
         let restart_id = restart.id().clone();
         let quit_id = quit.id().clone();
 
         let menu = Menu::with_items(&[
             &capture,
+            &open_save_dir,
             &open_config_dir,
             &PredefinedMenuItem::separator(),
             &restart,
@@ -49,6 +53,7 @@ impl Tray {
             }
             let item = match action {
                 TrayAction::Capture => &capture,
+                TrayAction::OpenSaveDir => &open_save_dir,
                 TrayAction::OpenConfigDir => &open_config_dir,
                 TrayAction::Restart => &restart,
                 TrayAction::Quit => &quit,
@@ -68,6 +73,8 @@ impl Tray {
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let action = if event.id == capture_id {
                 TrayAction::Capture
+            } else if event.id == open_save_dir_id {
+                TrayAction::OpenSaveDir
             } else if event.id == open_config_dir_id {
                 TrayAction::OpenConfigDir
             } else if event.id == restart_id {

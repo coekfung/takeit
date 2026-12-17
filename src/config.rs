@@ -89,7 +89,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            save_dir: dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")),
+            save_dir: dirs::picture_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("TakeIt"),
             format: ImageFormat::default(),
             log_level: LogLevel::default(),
             language: Language::default(),

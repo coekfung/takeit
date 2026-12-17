@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod config;
 mod hotkey;
 mod logging;
@@ -9,12 +10,14 @@ mod tray;
 rust_i18n::i18n!("locales", fallback = "en");
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -94,14 +97,63 @@ impl ApplicationHandler<AppEvent> for App {
                 self.hotkeys = None;
                 self.fatal_error = Some(err.context("failed to initialize tray"));
                 event_loop.exit();
+                return;
             }
+        }
+
+        if !platform::ensure_screen_capture_permission(false) {
+            warn!("screen recording permission not granted");
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Hotkey(HotkeyAction::Capture) | AppEvent::Tray(TrayAction::Capture) => {
-                info!(config = ?self.config, "capture triggered");
+                if !platform::ensure_screen_capture_permission(true) {
+                    warn!("screen recording permission not granted");
+                    return;
+                }
+
+                let started = Instant::now();
+                match capture::capture_all() {
+                    Ok(monitors) => {
+                        info!(
+                            count = monitors.len(),
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "captured monitors"
+                        );
+                        for m in &monitors {
+                            info!(
+                                id = m.id,
+                                x = m.x,
+                                y = m.y,
+                                width = m.width,
+                                height = m.height,
+                                scale_factor = m.scale_factor,
+                                pixel_width = m.pixel_width,
+                                pixel_height = m.pixel_height,
+                                bytes = m.rgba.len(),
+                                "monitor"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        error!("failed to capture screen: {err:#}");
+                    }
+                }
+            }
+            AppEvent::Tray(TrayAction::OpenSaveDir) => {
+                let result = fs::create_dir_all(&self.config.save_dir)
+                    .with_context(|| {
+                        format!(
+                            "failed to create screenshots folder {}",
+                            self.config.save_dir.display()
+                        )
+                    })
+                    .and_then(|()| platform::open_dir(&self.config.save_dir));
+                if let Err(err) = result {
+                    error!("failed to open screenshots folder: {err:#}");
+                }
             }
             AppEvent::Tray(TrayAction::OpenConfigDir) => {
                 if let Err(err) = platform::open_dir(&self.config_dir) {

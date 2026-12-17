@@ -5,6 +5,7 @@ use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
     CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationStopAlertLevel,
 };
+use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_foundation::{NSString, NSURL};
 use rust_i18n::t;
 
@@ -22,6 +23,20 @@ pub fn open_dir(path: &Path) -> Result<()> {
         bail!("NSWorkspace failed to open {}", path.display());
     }
     Ok(())
+}
+
+pub fn ensure_screen_capture_permission(notify: bool) -> bool {
+    if CGPreflightScreenCaptureAccess() {
+        return true;
+    }
+    CGRequestScreenCaptureAccess();
+    if notify {
+        show_error(
+            &t!("dialog.permission_title"),
+            &t!("dialog.screen_capture_permission_macos"),
+        );
+    }
+    false
 }
 
 pub fn show_error(title: &str, message: &str) {
