@@ -2,6 +2,7 @@
 name = "takeit"
 version = "0.1.0"
 edition = "2024"
+description = "Lightweight cross-platform screenshot utility"
 
 [dependencies]
 anyhow = "1"
@@ -23,3 +24,21 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[package.metadata.packager]
+product-name = "TakeIt"
+identifier = "wang.coekfung.takeit"
+before-packaging-command = "cargo build --release"
+icons = [
+    "packaging/icons/icon.icns",
+    "packaging/icons/icon.ico",
+    "packaging/icons/icon.png",
+]
+
+[package.metadata.packager.macos]
+background-app = true
+info-plist-path = "./packaging/macos/Info.plist"
+minimum-system-version = "13.0"
