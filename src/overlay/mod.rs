@@ -46,6 +46,15 @@ pub struct OverlaySession {
     active: Option<ActiveSelection>,
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for OverlaySession {
+    fn drop(&mut self) {
+        if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
+        }
+    }
+}
+
 impl OverlaySession {
     pub fn open(event_loop: &ActiveEventLoop, monitors: Vec<CapturedMonitor>) -> Result<Self> {
         if monitors.is_empty() {

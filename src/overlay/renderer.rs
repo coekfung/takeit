@@ -133,6 +133,11 @@ impl OverlayRenderer {
         let Some(surface) = self.surfaces.get_mut(&window_id) else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::Focused(true)) && !surface.egui_state.is_pointer_in_window()
+        {
+            objc2_app_kit::NSCursor::crosshairCursor().set();
+        }
         surface
             .egui_state
             .on_window_event(&surface.window, event)

@@ -18,7 +18,7 @@ use std::process::Command;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
-use tracing::{error, info, trace, warn};
+use tracing::{error, info, trace};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -105,9 +105,8 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
 
-        if !platform::ensure_screen_capture_permission(false) {
-            warn!("screen recording permission not granted");
-        }
+        #[cfg(target_os = "macos")]
+        let _ = ensure_macos_screen_capture_permission(false);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -116,8 +115,8 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.overlay.is_some() {
                     return;
                 }
-                if !platform::ensure_screen_capture_permission(true) {
-                    warn!("screen recording permission not granted");
+                #[cfg(target_os = "macos")]
+                if !ensure_macos_screen_capture_permission(true) {
                     return;
                 }
 
@@ -231,6 +230,24 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_screen_capture_permission(notify: bool) -> bool {
+    use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+
+    if CGPreflightScreenCaptureAccess() {
+        return true;
+    }
+    CGRequestScreenCaptureAccess();
+    tracing::warn!("screen recording permission not granted");
+    if notify {
+        platform::show_error(
+            &t!("dialog.permission_title"),
+            &t!("dialog.screen_capture_permission_macos"),
+        );
+    }
+    false
 }
 
 fn install_panic_hook() {

@@ -9,7 +9,6 @@ use objc2_app_kit::{
 use objc2_core_foundation::{
     CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationStopAlertLevel,
 };
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 use rust_i18n::t;
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -31,20 +30,6 @@ pub fn open_dir(path: &Path) -> Result<()> {
         bail!("NSWorkspace failed to open {}", path.display());
     }
     Ok(())
-}
-
-pub fn ensure_screen_capture_permission(notify: bool) -> bool {
-    if CGPreflightScreenCaptureAccess() {
-        return true;
-    }
-    CGRequestScreenCaptureAccess();
-    if notify {
-        show_error(
-            &t!("dialog.permission_title"),
-            &t!("dialog.screen_capture_permission_macos"),
-        );
-    }
-    false
 }
 
 pub fn configure_overlay_attributes(
@@ -87,11 +72,15 @@ pub fn configure_overlay_window(
 
 pub fn present_overlay_windows(windows: &[Arc<Window>]) -> Result<()> {
     let mtm = MainThreadMarker::new().context("overlay must be presented on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.unhideWithoutActivation();
+    // `NSApplication::activate` requires macOS 14+ (our target is 13.0) and cooperative
+    // activation can be ignored when stealing focus from another app via a global hotkey.
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
     for window in windows {
         with_ns_window(window, |ns_window, _| ns_window.orderFrontRegardless())?;
     }
-    #[allow(deprecated)]
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 
     let cursor = NSEvent::mouseLocation();
     let target = windows
@@ -109,7 +98,7 @@ pub fn present_overlay_windows(windows: &[Arc<Window>]) -> Result<()> {
         .or_else(|| windows.first());
 
     if let Some(window) = target {
-        focus_overlay_window(window)?;
+        with_ns_window(window, |ns_window, _| ns_window.makeKeyAndOrderFront(None))?;
     }
     Ok(())
 }
