@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod hotkey;
 mod logging;
 mod platform;
 mod tray;
@@ -20,10 +21,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::WindowId;
 
 use crate::config::{Config, Language, LogLevel};
+use crate::hotkey::{HotkeyAction, Hotkeys};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
 enum AppEvent {
+    Hotkey(HotkeyAction),
     Tray(TrayAction),
 }
 
@@ -37,6 +40,7 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     config: Config,
     config_dir: PathBuf,
+    hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
@@ -48,6 +52,7 @@ impl App {
             proxy,
             config,
             config_dir,
+            hotkeys: None,
             tray: None,
             exit_action: ExitAction::Quit,
             fatal_error: None,
@@ -60,12 +65,27 @@ impl ApplicationHandler<AppEvent> for App {
         if self.tray.is_some() {
             return;
         }
+
+        let bindings = [(HotkeyAction::Capture, self.config.hotkeys.capture.as_str())];
+        let proxy = self.proxy.clone();
+        match Hotkeys::register(&bindings, move |action| {
+            let _ = proxy.send_event(AppEvent::Hotkey(action));
+        }) {
+            Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+            Err(err) => {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+                return;
+            }
+        }
+
         let proxy = self.proxy.clone();
         match Tray::new(move |action| {
             let _ = proxy.send_event(AppEvent::Tray(action));
         }) {
             Ok(tray) => self.tray = Some(tray),
             Err(err) => {
+                self.hotkeys = None;
                 self.fatal_error = Some(err.context("failed to initialize tray"));
                 event_loop.exit();
             }
@@ -74,7 +94,7 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::Tray(TrayAction::Capture) => {
+            AppEvent::Hotkey(HotkeyAction::Capture) | AppEvent::Tray(TrayAction::Capture) => {
                 info!(config = ?self.config, "capture triggered");
             }
             AppEvent::Tray(TrayAction::OpenConfigDir) => {
@@ -84,10 +104,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::Tray(TrayAction::Restart) => {
                 self.exit_action = ExitAction::Restart;
+                self.hotkeys = None;
                 self.tray = None;
                 event_loop.exit();
             }
             AppEvent::Tray(TrayAction::Quit) => {
+                self.hotkeys = None;
                 self.tray = None;
                 event_loop.exit();
             }

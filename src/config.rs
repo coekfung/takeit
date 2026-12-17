@@ -56,22 +56,36 @@ impl Language {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct HotkeysConfig {
+    pub capture: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            capture: default_capture_hotkey().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    pub hotkey: String,
     pub save_dir: PathBuf,
     pub format: ImageFormat,
     pub log_level: LogLevel,
     pub language: Language,
+    pub hotkeys: HotkeysConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: default_hotkey().to_string(),
             save_dir: dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")),
             format: ImageFormat::default(),
             log_level: LogLevel::default(),
             language: Language::default(),
+            hotkeys: HotkeysConfig::default(),
         }
     }
 }
@@ -120,7 +134,7 @@ fn format_parse_error(path: &Path, content: &str, err: &toml::de::Error) -> Erro
     }
 }
 
-fn default_hotkey() -> &'static str {
+fn default_capture_hotkey() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "Cmd+Shift+A"

@@ -7,6 +7,7 @@ description = "Lightweight cross-platform screenshot utility"
 [dependencies]
 anyhow = "1"
 dirs = "7"
+global-hotkey = "0.11"
 rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 sys-locale = "0.3"
