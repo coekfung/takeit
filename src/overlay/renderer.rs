@@ -52,7 +52,7 @@ impl OverlayRenderer {
         let mut painter = pollster::block_on(Painter::new(
             egui_ctx.clone(),
             config,
-            false,
+            cfg!(target_os = "macos"),
             RendererOptions::default(),
         ));
 

@@ -57,6 +57,7 @@ pub fn configure_overlay_attributes(
     attrs
         .with_position(LogicalPosition::new(x, y))
         .with_inner_size(LogicalSize::new(width, height))
+        .with_transparent(true)
         .with_has_shadow(false)
         .with_accepts_first_mouse(true)
         .with_movable_by_window_background(false)
@@ -87,7 +88,6 @@ pub fn configure_overlay_window(
 pub fn present_overlay_windows(windows: &[Arc<Window>]) -> Result<()> {
     let mtm = MainThreadMarker::new().context("overlay must be presented on the main thread")?;
     for window in windows {
-        window.set_visible(true);
         with_ns_window(window, |ns_window, _| ns_window.orderFrontRegardless())?;
     }
     #[allow(deprecated)]

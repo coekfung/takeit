@@ -82,10 +82,22 @@ impl OverlaySession {
         }
 
         let mut renderer = OverlayRenderer::new(event_loop, &windows, monitors)?;
-        renderer.render_all(event_loop, |ui, texture_id, pixel_size| {
-            let _ = ui::draw_overlay(ui, texture_id, pixel_size, None);
-        });
-        platform::present_overlay_windows(&windows)?;
+        let render_initial = |renderer: &mut OverlayRenderer| {
+            renderer.render_all(event_loop, |ui, texture_id, pixel_size| {
+                let _ = ui::draw_overlay(ui, texture_id, pixel_size, None);
+            });
+        };
+        if cfg!(target_os = "macos") {
+            // macOS wgpu skips hidden windows as Occluded; show transparent windows first.
+            platform::present_overlay_windows(&windows)?;
+            render_initial(&mut renderer);
+            for window in &windows {
+                window.request_redraw();
+            }
+        } else {
+            render_initial(&mut renderer);
+            platform::present_overlay_windows(&windows)?;
+        }
         trace!("overlay opened");
         Ok(Self {
             renderer,
