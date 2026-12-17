@@ -91,7 +91,7 @@ impl Default for Config {
         Self {
             save_dir: dirs::picture_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("TakeIt"),
+                .join("takeit"),
             format: ImageFormat::default(),
             log_level: LogLevel::default(),
             language: Language::default(),
