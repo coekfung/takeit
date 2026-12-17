@@ -18,15 +18,16 @@ use std::process::Command;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
-use tracing::{error, info, trace};
+use tracing::{error, info};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
+use crate::capture::CapturedMonitor;
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{CompleteKind, OverlayAction, OverlaySession};
+use crate::overlay::{CompleteKind, OverlayAction, OverlaySession, PixelRect};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -64,6 +65,58 @@ impl App {
             exit_action: ExitAction::Quit,
             fatal_error: None,
         }
+    }
+
+    fn start_capture(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if !ensure_macos_screen_capture_permission(true) {
+            return Ok(());
+        }
+
+        let monitors = capture::capture_all().context("failed to capture screen")?;
+        self.overlay =
+            Some(OverlaySession::open(event_loop, monitors).context("failed to open overlay")?);
+        Ok(())
+    }
+
+    fn export_selection(
+        &self,
+        kind: CompleteKind,
+        monitor: &CapturedMonitor,
+        region: PixelRect,
+    ) -> Result<()> {
+        let image = export::crop(monitor, region).context("failed to crop screenshot")?;
+        match kind {
+            CompleteKind::Copy => {
+                export::copy_to_clipboard(&image)?;
+                info!(
+                    width = image.width,
+                    height = image.height,
+                    "copied screenshot to clipboard"
+                );
+            }
+            CompleteKind::Save => {
+                let path = export::save_to_dir(&image, &self.config.save_dir, self.config.format)?;
+                info!(
+                    path = %path.display(),
+                    width = image.width,
+                    height = image.height,
+                    "saved screenshot"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn exit(&mut self, event_loop: &ActiveEventLoop, action: ExitAction) {
+        self.exit_action = action;
+        self.overlay = None;
+        self.hotkeys = None;
+        self.tray = None;
+        event_loop.exit();
     }
 }
 
@@ -112,41 +165,8 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Hotkey(HotkeyAction::Capture) | AppEvent::Tray(TrayAction::Capture) => {
-                if self.overlay.is_some() {
-                    return;
-                }
-                #[cfg(target_os = "macos")]
-                if !ensure_macos_screen_capture_permission(true) {
-                    return;
-                }
-
-                trace!("capturing monitors");
-                let monitors = match capture::capture_all() {
-                    Ok(monitors) => monitors,
-                    Err(err) => {
-                        error!("failed to capture screen: {err:#}");
-                        return;
-                    }
-                };
-                trace!(count = monitors.len(), "captured monitors");
-                for m in &monitors {
-                    trace!(
-                        id = m.id,
-                        x = m.x,
-                        y = m.y,
-                        width = m.width,
-                        height = m.height,
-                        scale_factor = m.scale_factor,
-                        pixel_width = m.pixel_width,
-                        pixel_height = m.pixel_height,
-                        bytes = m.rgba.len(),
-                        "monitor"
-                    );
-                }
-
-                match OverlaySession::open(event_loop, monitors) {
-                    Ok(session) => self.overlay = Some(session),
-                    Err(err) => error!("failed to open overlay: {err:#}"),
+                if let Err(err) = self.start_capture(event_loop) {
+                    error!("{err:#}");
                 }
             }
             AppEvent::Tray(TrayAction::OpenSaveDir) => {
@@ -167,19 +187,8 @@ impl ApplicationHandler<AppEvent> for App {
                     error!("failed to open config folder: {err:#}");
                 }
             }
-            AppEvent::Tray(TrayAction::Restart) => {
-                self.exit_action = ExitAction::Restart;
-                self.overlay = None;
-                self.hotkeys = None;
-                self.tray = None;
-                event_loop.exit();
-            }
-            AppEvent::Tray(TrayAction::Quit) => {
-                self.overlay = None;
-                self.hotkeys = None;
-                self.tray = None;
-                event_loop.exit();
-            }
+            AppEvent::Tray(TrayAction::Restart) => self.exit(event_loop, ExitAction::Restart),
+            AppEvent::Tray(TrayAction::Quit) => self.exit(event_loop, ExitAction::Quit),
         }
     }
 
@@ -198,34 +207,8 @@ impl ApplicationHandler<AppEvent> for App {
                 region,
             } => {
                 self.overlay = None;
-                let image = match export::crop(&monitor, region) {
-                    Ok(image) => image,
-                    Err(err) => {
-                        error!("failed to crop screenshot: {err:#}");
-                        return;
-                    }
-                };
-                match kind {
-                    CompleteKind::Copy => match export::copy_to_clipboard(&image) {
-                        Ok(()) => info!(
-                            width = image.width,
-                            height = image.height,
-                            "copied screenshot to clipboard"
-                        ),
-                        Err(err) => error!("failed to copy screenshot: {err:#}"),
-                    },
-                    CompleteKind::Save => {
-                        match export::save_to_dir(&image, &self.config.save_dir, self.config.format)
-                        {
-                            Ok(path) => info!(
-                                path = %path.display(),
-                                width = image.width,
-                                height = image.height,
-                                "saved screenshot"
-                            ),
-                            Err(err) => error!("failed to save screenshot: {err:#}"),
-                        }
-                    }
+                if let Err(err) = self.export_selection(kind, &monitor, region) {
+                    error!("{err:#}");
                 }
             }
         }

@@ -1,6 +1,6 @@
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Margin, Order, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, pos2, vec2,
+    Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Margin, Order,
+    PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, pos2, vec2,
 };
 
 use crate::overlay::selection::{Handle, SelectionState};
@@ -28,19 +28,12 @@ pub enum ToolbarAction {
     Cancel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum UiEvent {
-    None,
-    StartDrag(Pos2),
-    Toolbar(ToolbarAction),
-}
-
 pub fn draw_overlay(
     ui: &mut Ui,
     texture_id: TextureId,
     pixel_size: (u32, u32),
-    selection: Option<&mut SelectionState>,
-) -> UiEvent {
+    selection: &mut SelectionState,
+) -> Option<ToolbarAction> {
     let bounds = ui.max_rect();
     let painter = ui.painter();
 
@@ -51,50 +44,38 @@ pub fn draw_overlay(
         Color32::WHITE,
     );
 
-    let (hover_pos, interact_pos, pressed, down, released) = ui.input(|i| {
-        (
-            i.pointer.hover_pos(),
-            i.pointer.interact_pos(),
-            i.pointer.primary_pressed(),
-            i.pointer.primary_down(),
-            i.pointer.primary_released(),
-        )
-    });
-
-    let Some(selection) = selection else {
-        painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(DIM_ALPHA));
-        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-        if pressed
-            && !released
-            && let Some(p) = interact_pos
-        {
-            return UiEvent::StartDrag(p);
-        }
-        return UiEvent::None;
-    };
-
     let toolbar_id = ui.make_persistent_id("overlay_toolbar");
-    let prev_toolbar_rect = selection
+    let toolbar_rect = selection
         .has_completed_selection()
         .then(|| ui.ctx().memory(|m| m.area_rect(toolbar_id)))
         .flatten();
-    let over_toolbar = prev_toolbar_rect
-        .zip(interact_pos)
-        .is_some_and(|(r, p)| r.contains(p));
-
-    if pressed && !over_toolbar {
-        if let Some(p) = interact_pos {
-            selection.begin_drag(p, bounds);
+    let hover_pos = ui.input(|input| {
+        for event in &input.events {
+            match *event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if !toolbar_rect.is_some_and(|r| r.contains(pos)) => {
+                    selection.begin_drag(pos, bounds);
+                }
+                Event::PointerMoved(pos) => selection.update_drag(pos, bounds),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if selection.is_dragging() => {
+                    selection.update_drag(pos, bounds);
+                    selection.end_drag();
+                }
+                _ => {}
+            }
         }
-    } else if down
-        && selection.is_dragging()
-        && let Some(p) = interact_pos
-    {
-        selection.update_drag(p, bounds);
-    }
-    if (released || !down) && selection.is_dragging() {
-        selection.end_drag();
-    }
+        input.pointer.hover_pos()
+    });
+    ui.ctx().set_cursor_icon(selection.cursor_for(hover_pos));
 
     if let Some(sel_rect) = selection.rect() {
         draw_dim_around(painter, bounds, sel_rect);
@@ -102,20 +83,14 @@ pub fn draw_overlay(
         if let Some(px) = selection.pixel_rect(bounds, pixel_size.0, pixel_size.1) {
             draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
         }
+        if !selection.is_dragging() {
+            return show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds);
+        }
     } else {
         painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(DIM_ALPHA));
     }
 
-    ui.ctx().set_cursor_icon(selection.cursor_for(hover_pos));
-
-    if selection.has_completed_selection()
-        && let Some(sel_rect) = selection.rect()
-        && let Some(action) = show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds)
-    {
-        return UiEvent::Toolbar(action);
-    }
-
-    UiEvent::None
+    None
 }
 
 fn show_toolbar(ctx: &egui::Context, id: Id, sel: Rect, bounds: Rect) -> Option<ToolbarAction> {
@@ -348,4 +323,38 @@ fn draw_cancel_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
         [pos2(c.x + 4.5, c.y - 4.5), pos2(c.x - 4.5, c.y + 4.5)],
         stroke,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_in_one_frame_uses_press_and_release_positions() {
+        let start = pos2(10.0, 20.0);
+        let end = pos2(110.0, 120.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![
+                button(start, true),
+                Event::PointerMoved(pos2(50.0, 60.0)),
+                button(end, false),
+            ],
+            ..Default::default()
+        };
+        let mut state = SelectionState::default();
+        egui::Context::default()
+            .run_ui(input, |ui| {
+                draw_overlay(ui, TextureId::User(1), (800, 600), &mut state);
+            })
+            .drop_without_applying_deltas();
+
+        assert!(state.has_completed_selection());
+        assert_eq!(state.rect(), Some(Rect::from_two_pos(start, end)));
+    }
 }

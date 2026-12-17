@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use tracing::trace;
 use xcap::Monitor;
 
 pub struct CapturedMonitor {
@@ -7,13 +8,13 @@ pub struct CapturedMonitor {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub scale_factor: f32,
     pub pixel_width: u32,
     pub pixel_height: u32,
     pub rgba: Vec<u8>,
 }
 
 pub fn capture_all() -> Result<Vec<CapturedMonitor>> {
+    trace!("capturing monitors");
     let monitors = Monitor::all().context("failed to enumerate monitors")?;
     if monitors.is_empty() {
         bail!("no active monitors found");
@@ -26,13 +27,21 @@ pub fn capture_all() -> Result<Vec<CapturedMonitor>> {
         let y = monitor.y().context("failed to read monitor y")?;
         let width = monitor.width().context("failed to read monitor width")?;
         let height = monitor.height().context("failed to read monitor height")?;
-        let scale_factor = monitor
-            .scale_factor()
-            .context("failed to read monitor scale factor")?;
         let image = monitor
             .capture_image()
             .with_context(|| format!("failed to capture monitor {id}"))?;
         let (pixel_width, pixel_height) = image.dimensions();
+        trace!(
+            id,
+            x,
+            y,
+            width,
+            height,
+            pixel_width,
+            pixel_height,
+            bytes = image.len(),
+            "monitor"
+        );
 
         captured.push(CapturedMonitor {
             id,
@@ -40,12 +49,12 @@ pub fn capture_all() -> Result<Vec<CapturedMonitor>> {
             y,
             width,
             height,
-            scale_factor,
             pixel_width,
             pixel_height,
             rgba: image.into_raw(),
         });
     }
 
+    trace!(count = captured.len(), "captured monitors");
     Ok(captured)
 }

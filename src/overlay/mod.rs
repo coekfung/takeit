@@ -16,7 +16,7 @@ use crate::capture::CapturedMonitor;
 use crate::overlay::renderer::OverlayRenderer;
 pub use crate::overlay::selection::PixelRect;
 use crate::overlay::selection::SelectionState;
-use crate::overlay::ui::{ToolbarAction, UiEvent};
+use crate::overlay::ui::ToolbarAction;
 use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,7 @@ impl OverlaySession {
         let mut renderer = OverlayRenderer::new(event_loop, &windows, monitors)?;
         let render_initial = |renderer: &mut OverlayRenderer| {
             renderer.render_all(event_loop, |ui, texture_id, pixel_size| {
-                let _ = ui::draw_overlay(ui, texture_id, pixel_size, None);
+                ui::draw_overlay(ui, texture_id, pixel_size, &mut SelectionState::default());
             });
         };
         if cfg!(target_os = "macos") {
@@ -145,8 +145,7 @@ impl OverlaySession {
                 button: MouseButton::Right,
                 ..
             } => {
-                if let Some(mut active) = self.active.take() {
-                    active.state.clear();
+                if let Some(active) = self.active.take() {
                     self.renderer.request_redraw(active.window_id);
                     return OverlayAction::Continue;
                 }
@@ -199,55 +198,37 @@ impl OverlaySession {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
     ) -> OverlayAction {
-        let is_active = self
+        let mut state = self
             .active
-            .as_ref()
-            .is_some_and(|a| a.window_id == window_id);
-        let mut selection = if is_active {
-            self.active.as_mut().map(|a| &mut a.state)
-        } else {
-            None
-        };
+            .take_if(|a| a.window_id == window_id)
+            .map(|a| a.state)
+            .unwrap_or_default();
 
-        let Some((ui_event, bounds)) =
+        let Some((action, bounds)) =
             self.renderer
                 .render(window_id, event_loop, |ui, texture_id, pixel_size| {
-                    ui::draw_overlay(ui, texture_id, pixel_size, selection.as_deref_mut())
+                    ui::draw_overlay(ui, texture_id, pixel_size, &mut state)
                 })
         else {
             return OverlayAction::Continue;
         };
 
-        if let Some(active) = self.active.as_mut()
-            && active.window_id == window_id
-        {
-            active.bounds = bounds;
-            if active.state.rect().is_none() && !active.state.is_dragging() {
-                self.active = None;
+        if state.rect().is_some() {
+            if let Some(prev) = self.active.take() {
+                self.renderer.request_redraw(prev.window_id);
             }
+            self.active = Some(ActiveSelection {
+                window_id,
+                state,
+                bounds,
+            });
         }
 
-        match ui_event {
-            UiEvent::None => OverlayAction::Continue,
-            UiEvent::StartDrag(pos) => {
-                if let Some(prev) = self.active.take()
-                    && prev.window_id != window_id
-                {
-                    self.renderer.request_redraw(prev.window_id);
-                }
-                let mut state = SelectionState::default();
-                state.begin_drag(pos, bounds);
-                self.active = Some(ActiveSelection {
-                    window_id,
-                    state,
-                    bounds,
-                });
-                self.renderer.request_redraw(window_id);
-                OverlayAction::Continue
-            }
-            UiEvent::Toolbar(ToolbarAction::Cancel) => OverlayAction::Cancel,
-            UiEvent::Toolbar(ToolbarAction::Copy) => self.complete(CompleteKind::Copy),
-            UiEvent::Toolbar(ToolbarAction::Save) => self.complete(CompleteKind::Save),
+        match action {
+            None => OverlayAction::Continue,
+            Some(ToolbarAction::Cancel) => OverlayAction::Cancel,
+            Some(ToolbarAction::Copy) => self.complete(CompleteKind::Copy),
+            Some(ToolbarAction::Save) => self.complete(CompleteKind::Save),
         }
     }
 

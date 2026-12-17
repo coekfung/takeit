@@ -45,6 +45,7 @@ impl OverlayRenderer {
         monitors: Vec<CapturedMonitor>,
     ) -> Result<Self> {
         let egui_ctx = egui::Context::default();
+        egui_ctx.set_embed_viewports(false);
         let config = WgpuConfiguration {
             wgpu_setup: WgpuSetup::from_display_handle(event_loop.owned_display_handle()),
             ..Default::default()
@@ -61,7 +62,7 @@ impl OverlayRenderer {
             let viewport_id = if idx == 0 {
                 ViewportId::ROOT
             } else {
-                ViewportId::from_hash_of(monitor.id)
+                register_child_viewport(&egui_ctx, monitor.id)
             };
             pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))
                 .with_context(|| format!("failed to attach overlay window {}", monitor.id))?;
@@ -217,6 +218,21 @@ impl OverlayRenderer {
     }
 }
 
+fn register_child_viewport(ctx: &egui::Context, monitor_id: u32) -> ViewportId {
+    let id = ViewportId::from_hash_of(monitor_id);
+    // Winit draws each window separately. egui needs the child declared on every root pass.
+    ctx.on_begin_pass(
+        "overlay viewport",
+        Arc::new(move |ui| {
+            if ui.ctx().viewport_id() == ViewportId::ROOT {
+                ui.ctx()
+                    .show_viewport_deferred(id, Default::default(), |_, _| {});
+            }
+        }),
+    );
+    id
+}
+
 fn upload_screenshot_texture(painter: &Painter, monitor: &CapturedMonitor) -> Result<TextureId> {
     let state = painter
         .render_state()
@@ -258,4 +274,25 @@ fn upload_screenshot_texture(painter: &Painter, monitor: &CapturedMonitor) -> Re
         wgpu::FilterMode::Nearest,
     );
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_redraw_preserves_child_viewport() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let child = register_child_viewport(&ctx, 2);
+        let mut input = egui::RawInput {
+            viewport_id: child,
+            ..Default::default()
+        };
+        input.viewports.entry(child).or_default();
+        ctx.run_ui(input, |_| {}).drop_without_applying_deltas();
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        assert!(ctx.cumulative_pass_nr_for(child) > 0);
+    }
 }

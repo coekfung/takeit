@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use arboard::{Clipboard, ImageData};
 use chrono::Local;
 use image::codecs::jpeg::JpegEncoder;
-use image::{ColorType, ExtendedColorType, ImageEncoder};
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder};
 
 use crate::capture::CapturedMonitor;
 use crate::config::ImageFormat;
@@ -88,52 +89,53 @@ pub fn save_to_dir(image: &CroppedImage, dir: &Path, format: ImageFormat) -> Res
         ImageFormat::Png => "png",
         ImageFormat::Jpg => "jpg",
     };
-    let path = unique_output_path(dir, &stem, ext);
-    write_image(image, &path, format)?;
+    let (path, file) = create_output_file(dir, &stem, ext)?;
+    if let Err(err) = write_image(image, file, format) {
+        let _ = fs::remove_file(&path);
+        return Err(err).with_context(|| format!("failed to save screenshot {}", path.display()));
+    }
     Ok(path)
 }
 
-fn write_image(image: &CroppedImage, path: &Path, format: ImageFormat) -> Result<()> {
+fn create_output_file(dir: &Path, stem: &str, ext: &str) -> Result<(PathBuf, File)> {
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 0;
+    loop {
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                n += 1;
+                path = dir.join(format!("{stem}_{n}.{ext}"));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to create {}", path.display()));
+            }
+        }
+    }
+}
+
+fn write_image(image: &CroppedImage, output: impl Write, format: ImageFormat) -> Result<()> {
+    let mut writer = BufWriter::new(output);
     match format {
-        ImageFormat::Png => {
-            image::save_buffer_with_format(
-                path,
+        ImageFormat::Png => PngEncoder::new(&mut writer)
+            .write_image(
                 &image.rgba,
                 image.width,
                 image.height,
-                ColorType::Rgba8,
-                image::ImageFormat::Png,
+                ExtendedColorType::Rgba8,
             )
-            .with_context(|| format!("failed to save PNG {}", path.display()))?;
-        }
+            .context("failed to encode PNG")?,
         ImageFormat::Jpg => {
             let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
             for px in image.rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&px[..3]);
             }
-            let file = File::create(path)
-                .with_context(|| format!("failed to create JPEG {}", path.display()))?;
-            let mut writer = BufWriter::new(file);
             JpegEncoder::new_with_quality(&mut writer, JPEG_QUALITY)
                 .write_image(&rgb, image.width, image.height, ExtendedColorType::Rgb8)
-                .with_context(|| format!("failed to encode JPEG {}", path.display()))?;
+                .context("failed to encode JPEG")?;
         }
     }
-    Ok(())
-}
-
-fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let candidate = dir.join(format!("{stem}.{ext}"));
-    if !candidate.exists() {
-        return candidate;
-    }
-    for n in 1u32.. {
-        let candidate = dir.join(format!("{stem}_{n}.{ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!()
+    writer.flush().context("failed to flush screenshot")
 }
 
 #[cfg(test)]
@@ -154,10 +156,21 @@ mod tests {
             y: 0,
             width: 4,
             height: 3,
-            scale_factor: 1.0,
             pixel_width: 4,
             pixel_height: 3,
             rgba,
+        }
+    }
+
+    #[test]
+    fn reports_buffered_write_failures() {
+        let image = CroppedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        };
+        for format in [ImageFormat::Png, ImageFormat::Jpg] {
+            assert!(write_image(&image, &mut [][..], format).is_err());
         }
     }
 

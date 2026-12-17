@@ -93,11 +93,6 @@ impl SelectionState {
         self.rect.is_some() && self.drag.is_none()
     }
 
-    pub fn clear(&mut self) {
-        self.rect = None;
-        self.drag = None;
-    }
-
     pub fn hit_test(&self, pos: Pos2) -> HitTest {
         let Some(rect) = self.rect else {
             return HitTest::Outside;
