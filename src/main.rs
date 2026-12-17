@@ -3,18 +3,21 @@ mod logging;
 mod platform;
 mod tray;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Error, Result};
+use rust_i18n::t;
 use tracing::{error, info};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
-use crate::config::{Config, LogLevel};
+use crate::config::{Config, Language, LogLevel};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
@@ -104,10 +107,10 @@ fn install_panic_hook() {
 
 fn notify_fatal(detail: &str) {
     let message = match platform::log_dir() {
-        Ok(dir) => format!("{detail}\n\nLogs: {}", dir.display()),
+        Ok(dir) => format!("{detail}\n\n{}", t!("dialog.logs", path = dir.display())),
         Err(_) => detail.to_string(),
     };
-    platform::show_error("TakeIt Error", &message);
+    platform::show_error(&t!("dialog.error_title"), &message);
 }
 
 fn restart_self() -> Result<()> {
@@ -145,6 +148,7 @@ fn run(config: Config, config_dir: PathBuf) -> Result<ExitAction> {
 }
 
 fn main() -> Result<()> {
+    rust_i18n::set_locale(&Language::Auto.resolve());
     install_panic_hook();
 
     let (config, config_dir) = match Config::load() {
@@ -157,6 +161,8 @@ fn main() -> Result<()> {
             return Err(err);
         }
     };
+
+    rust_i18n::set_locale(&config.language.resolve());
 
     let guard = match logging::init(config.log_level) {
         Ok(guard) => guard,

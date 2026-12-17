@@ -35,6 +35,25 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Auto,
+    En,
+    Zh,
+}
+
+impl Language {
+    pub fn resolve(self) -> String {
+        match self {
+            Self::Auto => sys_locale::get_locale().unwrap_or_else(|| "en".to_string()),
+            Self::En => "en".to_string(),
+            Self::Zh => "zh".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -42,6 +61,7 @@ pub struct Config {
     pub save_dir: PathBuf,
     pub format: ImageFormat,
     pub log_level: LogLevel,
+    pub language: Language,
 }
 
 impl Default for Config {
@@ -51,6 +71,7 @@ impl Default for Config {
             save_dir: dirs::picture_dir().unwrap_or_else(|| PathBuf::from(".")),
             format: ImageFormat::default(),
             log_level: LogLevel::default(),
+            language: Language::default(),
         }
     }
 }

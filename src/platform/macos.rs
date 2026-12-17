@@ -6,6 +6,7 @@ use objc2_core_foundation::{
     CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationStopAlertLevel,
 };
 use objc2_foundation::{NSString, NSURL};
+use rust_i18n::t;
 
 pub fn log_dir() -> Result<PathBuf> {
     let home = dirs::home_dir().context("failed to determine home directory")?;
@@ -26,7 +27,7 @@ pub fn open_dir(path: &Path) -> Result<()> {
 pub fn show_error(title: &str, message: &str) {
     let header = CFString::from_str(title);
     let body = CFString::from_str(message);
-    let ok = CFString::from_str("OK");
+    let ok = CFString::from_str(&t!("dialog.ok"));
     let mut response: CFOptionFlags = 0;
 
     unsafe {

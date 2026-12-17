@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 dirs = "7"
+rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
 toml = "1"
 tracing = "0.1"
 tracing-appender = "0.2"

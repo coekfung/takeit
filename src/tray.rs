@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use rust_i18n::t;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -18,10 +19,10 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Result<Self> {
-        let capture = MenuItem::new("Capture", true, None);
-        let open_config_dir = MenuItem::new("Open Config Folder", true, None);
-        let restart = MenuItem::new("Restart", true, None);
-        let quit = MenuItem::new("Quit", true, None);
+        let capture = MenuItem::new(t!("tray.capture"), true, None);
+        let open_config_dir = MenuItem::new(t!("tray.open_config_dir"), true, None);
+        let restart = MenuItem::new(t!("tray.restart"), true, None);
+        let quit = MenuItem::new(t!("tray.quit"), true, None);
         let capture_id = capture.id().clone();
         let open_config_dir_id = open_config_dir.id().clone();
         let restart_id = restart.id().clone();

@@ -1,0 +1,10 @@
+[tray]
+capture = "Capture"
+open_config_dir = "Open Config Folder"
+restart = "Restart"
+quit = "Quit"
+
+[dialog]
+error_title = "TakeIt Error"
+logs = "Logs: %{path}"
+ok = "OK"

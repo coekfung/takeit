@@ -1,0 +1,10 @@
+[tray]
+capture = "截图"
+open_config_dir = "打开配置文件夹"
+restart = "重启"
+quit = "退出"
+
+[dialog]
+error_title = "TakeIt 错误"
+logs = "日志目录：%{path}"
+ok = "确定"
