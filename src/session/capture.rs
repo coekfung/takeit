@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use egui::CursorIcon;
 use tracing::{error, trace};
 
-use crate::capture::CapturedMonitor;
+use crate::capture::{CapturedMonitor, MonitorGeometry, PixelRect};
 use crate::export::{self, CroppedImage};
 use crate::overlay::{OverlayBackend, OverlayEvent};
 use crate::ui::{CompleteKind, OverlayUi, UiAction, UiEffects};
@@ -13,6 +13,11 @@ pub enum CaptureOutcome {
     Cancel,
     Copy(CroppedImage),
     Save(CroppedImage),
+    Pin {
+        image: CroppedImage,
+        monitor: MonitorGeometry,
+        region: PixelRect,
+    },
 }
 
 pub struct CaptureSession<B: OverlayBackend> {
@@ -86,6 +91,11 @@ impl<B: OverlayBackend> CaptureSession<B> {
                     Ok(image) => match kind {
                         CompleteKind::Copy => CaptureOutcome::Copy(image),
                         CompleteKind::Save => CaptureOutcome::Save(image),
+                        CompleteKind::Pin => CaptureOutcome::Pin {
+                            image,
+                            monitor: self.monitor.geometry,
+                            region,
+                        },
                     },
                     Err(err) => {
                         error!("failed to crop screenshot: {err:#}");

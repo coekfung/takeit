@@ -36,6 +36,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSGraphics",
     "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -48,6 +50,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFCGTypes",
+    "CFData",
     "CFDate",
     "CFString",
     "CFURL",
@@ -55,8 +58,12 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 ] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
+    "CGColor",
+    "CGColorSpace",
+    "CGDataProvider",
     "CGEvent",
     "CGEventTypes",
+    "CGImage",
     "CGWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -97,6 +104,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CALayer",
     "CAMetalLayer",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-metal",
 ] }
 

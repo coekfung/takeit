@@ -11,3 +11,9 @@ logs = "Logs: %{path}"
 ok = "OK"
 permission_title = "Screen Recording Permission Required"
 screen_capture_permission_macos = "TakeIt needs Screen Recording permission to capture screenshots. Enable it in System Settings > Privacy & Security > Screen & System Audio Recording, then restart TakeIt."
+
+[pin]
+copy = "Copy"
+save = "Save"
+reset_size = "Actual Size"
+close = "Close"

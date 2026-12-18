@@ -24,6 +24,7 @@ const TOOLBAR_DEFAULT_HEIGHT: f32 = 36.0;
 pub enum ToolbarAction {
     Copy,
     Save,
+    Pin,
     Cancel,
 }
 
@@ -133,12 +134,17 @@ fn show_toolbar(ctx: &egui::Context, id: Id, sel: Rect, bounds: Rect) -> Option<
                         if save.clicked() {
                             action = Some(ToolbarAction::Save);
                         }
+                        let pin = icon_button(ui, false, draw_pin_icon);
+                        if pin.clicked() {
+                            action = Some(ToolbarAction::Pin);
+                        }
                         toolbar_divider(ui);
                         let cancel = icon_button(ui, true, draw_cancel_icon);
                         if cancel.clicked() {
                             action = Some(ToolbarAction::Cancel);
                         }
-                        any_button_hovered = copy.hovered() || save.hovered() || cancel.hovered();
+                        any_button_hovered =
+                            copy.hovered() || save.hovered() || pin.hovered() || cancel.hovered();
                     });
                 });
         });
@@ -272,6 +278,26 @@ fn draw_save_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
         ],
         stroke,
     );
+}
+
+fn draw_pin_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    painter.line_segment(
+        [pos2(c.x - 3.5, c.y - 5.5), pos2(c.x + 3.5, c.y - 5.5)],
+        stroke,
+    );
+    painter.line(
+        vec![
+            pos2(c.x - 2.5, c.y - 5.5),
+            pos2(c.x - 2.5, c.y - 0.5),
+            pos2(c.x - 5.0, c.y + 1.5),
+            pos2(c.x + 5.0, c.y + 1.5),
+            pos2(c.x + 2.5, c.y - 0.5),
+            pos2(c.x + 2.5, c.y - 5.5),
+        ],
+        stroke,
+    );
+    painter.line_segment([pos2(c.x, c.y + 1.5), pos2(c.x, c.y + 6.5)], stroke);
 }
 
 fn draw_cancel_icon(painter: &egui::Painter, c: Pos2, color: Color32) {

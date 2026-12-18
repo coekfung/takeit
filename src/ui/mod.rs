@@ -16,6 +16,7 @@ use crate::ui::selection::SelectionState;
 pub enum CompleteKind {
     Copy,
     Save,
+    Pin,
 }
 
 pub enum UiAction {
@@ -169,6 +170,7 @@ impl OverlayUi {
             Some(ToolbarAction::Cancel) => self.begin_cancel(&mut effects),
             Some(ToolbarAction::Copy) => effects.action = Some(self.complete(CompleteKind::Copy)),
             Some(ToolbarAction::Save) => effects.action = Some(self.complete(CompleteKind::Save)),
+            Some(ToolbarAction::Pin) => effects.action = Some(self.complete(CompleteKind::Pin)),
         }
 
         if effects.action.is_some() {

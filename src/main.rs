@@ -6,6 +6,7 @@ mod export;
 mod hotkey;
 mod logging;
 mod overlay;
+mod pin;
 mod platform;
 mod session;
 mod tray;
@@ -13,6 +14,7 @@ mod ui;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process::Command;
@@ -26,6 +28,7 @@ use tracing::{error, info};
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
 use crate::overlay::{NativeOverlay, OverlayBackend, OverlayEvent};
+use crate::pin::{Pin, PinEvent};
 use crate::platform::{AppHandler, AppProxy, LoopControl};
 use crate::session::{CaptureOutcome, CaptureSession};
 use crate::tray::{Tray, TrayAction};
@@ -35,6 +38,7 @@ enum AppEvent {
     Hotkey(HotkeyAction),
     Tray(TrayAction),
     Overlay(OverlayEvent),
+    Pin(u64, PinEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,8 @@ struct App {
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
     session: Option<CaptureSession<NativeOverlay>>,
+    pins: HashMap<u64, Pin>,
+    next_pin_id: u64,
     overlay_resources: <NativeOverlay as OverlayBackend>::Resources,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
@@ -60,6 +66,8 @@ impl App {
             hotkeys: None,
             tray: None,
             session: None,
+            pins: HashMap::new(),
+            next_pin_id: 1,
             overlay_resources: Default::default(),
             exit_action: ExitAction::Quit,
             fatal_error: None,
@@ -88,7 +96,11 @@ impl App {
         Ok(())
     }
 
-    fn finish_capture(&self, outcome: CaptureOutcome) -> Result<()> {
+    fn finish_capture(
+        &mut self,
+        proxy: &AppProxy<AppEvent>,
+        outcome: CaptureOutcome,
+    ) -> Result<()> {
         match outcome {
             CaptureOutcome::Cancel => {}
             CaptureOutcome::Copy(image) => {
@@ -108,6 +120,62 @@ impl App {
                     "saved screenshot"
                 );
             }
+            CaptureOutcome::Pin {
+                image,
+                monitor,
+                region,
+            } => {
+                let id = self.next_pin_id;
+                self.next_pin_id += 1;
+                let width = image.width;
+                let height = image.height;
+                let pin_proxy = proxy.clone();
+                let pin = Pin::open(
+                    image,
+                    monitor,
+                    region,
+                    Arc::new(move |event| pin_proxy.send(AppEvent::Pin(id, event))),
+                )
+                .context("failed to open pin window")?;
+                self.pins.insert(id, pin);
+                info!(id, width, height, "pinned screenshot");
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_pin_event(&mut self, id: u64, event: PinEvent) -> Result<()> {
+        match event {
+            PinEvent::Close => {
+                self.pins.remove(&id);
+            }
+            PinEvent::Copy => {
+                if let Some(pin) = self.pins.get(&id) {
+                    export::copy_to_clipboard(pin.image())?;
+                    info!(
+                        id,
+                        width = pin.image().width,
+                        height = pin.image().height,
+                        "copied pinned screenshot to clipboard"
+                    );
+                }
+            }
+            PinEvent::Save => {
+                if let Some(pin) = self.pins.get(&id) {
+                    let path = export::save_to_dir(
+                        pin.image(),
+                        &self.config.save_dir,
+                        self.config.format,
+                    )?;
+                    info!(
+                        id,
+                        path = %path.display(),
+                        width = pin.image().width,
+                        height = pin.image().height,
+                        "saved pinned screenshot"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -115,6 +183,7 @@ impl App {
     fn fail(&mut self, control: &mut LoopControl, err: Error) {
         self.fatal_error = Some(err);
         self.session = None;
+        self.pins.clear();
         self.hotkeys = None;
         self.tray = None;
         control.exit();
@@ -123,6 +192,7 @@ impl App {
     fn exit(&mut self, control: &mut LoopControl, action: ExitAction) {
         self.exit_action = action;
         self.session = None;
+        self.pins.clear();
         self.hotkeys = None;
         self.tray = None;
         control.exit();
@@ -196,9 +266,14 @@ impl AppHandler<AppEvent> for App {
                 };
                 if let Some(outcome) = session.handle_event(overlay_event) {
                     self.session = None;
-                    if let Err(err) = self.finish_capture(outcome) {
+                    if let Err(err) = self.finish_capture(proxy, outcome) {
                         error!("{err:#}");
                     }
+                }
+            }
+            AppEvent::Pin(id, event) => {
+                if let Err(err) = self.handle_pin_event(id, event) {
+                    error!("{err:#}");
                 }
             }
         }
