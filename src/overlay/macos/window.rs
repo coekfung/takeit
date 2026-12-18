@@ -13,21 +13,23 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    MainThreadMarker, NSNotificationCenter, NSObject, NSPoint, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize,
+};
 use objc2_metal::{MTLDevice, MTLPixelFormat};
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 
 use crate::capture::MonitorGeometry;
-use crate::overlay::{OverlayEvent, OverlayKey, SurfaceId};
+use crate::overlay::{OverlayEvent, OverlayKey};
 
-type EventCallback = Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>;
+type EventCallback = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
 
 const KEYCODE_RETURN: u16 = 36;
 const KEYCODE_ESCAPE: u16 = 53;
 const KEYCODE_KP_ENTER: u16 = 76;
 
 pub(super) struct WindowIvars {
-    surface_id: SurfaceId,
     on_event: EventCallback,
     view: Retained<OverlayView>,
 }
@@ -55,7 +57,7 @@ define_class!(
                 let _: () = msg_send![super(self), becomeKeyWindow];
             }
             self.ivars().view.apply_cursor_now();
-            (self.ivars().on_event)(self.ivars().surface_id, OverlayEvent::Focused(true));
+            (self.ivars().on_event)(OverlayEvent::Focused(true));
         }
 
         #[unsafe(method(resignKeyWindow))]
@@ -63,17 +65,17 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), resignKeyWindow];
             }
-            (self.ivars().on_event)(self.ivars().surface_id, OverlayEvent::Focused(false));
+            (self.ivars().on_event)(OverlayEvent::Focused(false));
         }
 
         #[unsafe(method(performClose:))]
         fn perform_close(&self, _sender: Option<&AnyObject>) {
-            (self.ivars().on_event)(self.ivars().surface_id, OverlayEvent::CloseRequested);
+            (self.ivars().on_event)(OverlayEvent::CloseRequested);
         }
 
         #[unsafe(method(applicationDidBecomeActive:))]
         fn application_did_become_active(&self, _notification: Option<&AnyObject>) {
-            if self.contains_screen_point(NSEvent::mouseLocation()) && !self.isKeyWindow() {
+            if !self.isKeyWindow() {
                 self.makeKeyAndOrderFront(None);
             }
             self.ivars().view.apply_cursor_now();
@@ -81,22 +83,12 @@ define_class!(
     }
 );
 
-impl OverlayWindow {
-    pub(super) fn contains_screen_point(&self, pt: NSPoint) -> bool {
-        let frame = self.frame();
-        pt.x >= frame.origin.x
-            && pt.x < frame.origin.x + frame.size.width
-            && pt.y >= frame.origin.y
-            && pt.y < frame.origin.y + frame.size.height
-    }
-}
-
 pub(super) struct ViewIvars {
-    surface_id: SurfaceId,
     on_event: EventCallback,
     cursor_icon: Cell<CursorIcon>,
     cursor: RefCell<Retained<NSCursor>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    display_link: RefCell<Option<Retained<CADisplayLink>>>,
 }
 
 define_class!(
@@ -158,9 +150,12 @@ define_class!(
             self.ivars().cursor.borrow().set();
         }
 
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.emit(OverlayEvent::PointerEntered);
+        #[unsafe(method(onDisplayLink:))]
+        fn on_display_link(&self, _sender: Option<&CADisplayLink>) {
+            if let Some(link) = self.ivars().display_link.borrow().as_ref() {
+                link.setPaused(true);
+            }
+            self.emit(OverlayEvent::RedrawRequested);
         }
 
         #[unsafe(method(mouseExited:))]
@@ -223,16 +218,15 @@ impl OverlayView {
     fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
-        surface_id: SurfaceId,
         on_event: EventCallback,
         metal_layer: &CAMetalLayer,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(ViewIvars {
-            surface_id,
             on_event,
             cursor_icon: Cell::new(CursorIcon::Crosshair),
             cursor: RefCell::new(NSCursor::crosshairCursor()),
             tracking_area: RefCell::new(None),
+            display_link: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // Assign layer before enabling `wantsLayer` to create a layer-hosting NSView.
@@ -241,8 +235,20 @@ impl OverlayView {
         view
     }
 
-    pub(super) fn emit(&self, event: OverlayEvent) {
-        (self.ivars().on_event)(self.ivars().surface_id, event);
+    fn emit(&self, event: OverlayEvent) {
+        (self.ivars().on_event)(event);
+    }
+
+    pub(super) fn request_redraw(&self) {
+        if let Some(link) = self.ivars().display_link.borrow().as_ref() {
+            link.setPaused(false);
+        }
+    }
+
+    fn stop_display_link(&self) {
+        if let Some(link) = self.ivars().display_link.borrow_mut().take() {
+            link.invalidate();
+        }
     }
 
     fn pointer_pos(&self, event: &NSEvent) -> NSPoint {
@@ -301,7 +307,6 @@ pub(super) struct MacWindow {
 impl MacWindow {
     pub(super) fn new(
         mtm: MainThreadMarker,
-        surface_id: SurfaceId,
         geometry: MonitorGeometry,
         device: &ProtocolObject<dyn MTLDevice>,
         on_event: EventCallback,
@@ -320,10 +325,9 @@ impl MacWindow {
         ));
 
         let view_frame = NSRect::new(NSPoint::ZERO, frame.size);
-        let view = OverlayView::new(mtm, view_frame, surface_id, Arc::clone(&on_event), &layer);
+        let view = OverlayView::new(mtm, view_frame, Arc::clone(&on_event), &layer);
 
         let alloc = mtm.alloc::<OverlayWindow>().set_ivars(WindowIvars {
-            surface_id,
             on_event,
             view: view.clone(),
         });
@@ -355,6 +359,14 @@ impl MacWindow {
         // Re-apply frame after raising level so macOS does not clamp below the menu bar.
         window.setFrame_display(frame, false);
         view.updateTrackingAreas();
+        // Attach the display link after placing the window on its target monitor.
+        let display_link =
+            unsafe { view.displayLinkWithTarget_selector(&view, sel!(onDisplayLink:)) };
+        display_link.setPaused(true);
+        unsafe {
+            display_link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+        }
+        *view.ivars().display_link.borrow_mut() = Some(display_link);
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
                 &window,
@@ -371,14 +383,13 @@ impl MacWindow {
         })
     }
 
-    pub(super) fn focus(&self, force: bool) {
-        if force || !self.window.isKeyWindow() {
-            self.window.makeKeyAndOrderFront(None);
-            self.view.apply_cursor_now();
-        }
+    pub(super) fn focus(&self) {
+        self.window.makeKeyAndOrderFront(None);
+        self.view.apply_cursor_now();
     }
 
     pub(super) fn close(&self) {
+        self.view.stop_display_link();
         unsafe {
             NSNotificationCenter::defaultCenter().removeObserver(&self.window);
         }
@@ -389,6 +400,7 @@ impl MacWindow {
 
 impl Drop for MacWindow {
     fn drop(&mut self) {
+        self.view.stop_display_link();
         unsafe {
             NSNotificationCenter::defaultCenter().removeObserver(&self.window);
         }

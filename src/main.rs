@@ -25,7 +25,7 @@ use tracing::{error, info};
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{NativeOverlay, OverlayBackend, OverlayEvent, SurfaceId};
+use crate::overlay::{NativeOverlay, OverlayBackend, OverlayEvent};
 use crate::platform::{AppHandler, AppProxy, LoopControl};
 use crate::session::{CaptureOutcome, CaptureSession};
 use crate::tray::{Tray, TrayAction};
@@ -34,7 +34,7 @@ use crate::tray::{Tray, TrayAction};
 enum AppEvent {
     Hotkey(HotkeyAction),
     Tray(TrayAction),
-    Overlay(SurfaceId, OverlayEvent),
+    Overlay(OverlayEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +76,12 @@ impl App {
         }
 
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || capture::capture_all(tx));
+        thread::spawn(move || capture::capture_current(tx));
         let event_proxy = proxy.clone();
         let session = CaptureSession::<NativeOverlay>::open(
             rx,
             &mut self.overlay_resources,
-            Arc::new(move |id, event| event_proxy.send(AppEvent::Overlay(id, event))),
+            Arc::new(move |event| event_proxy.send(AppEvent::Overlay(event))),
         )
         .context("failed to open overlay")?;
         self.session = Some(session);
@@ -190,11 +190,11 @@ impl AppHandler<AppEvent> for App {
             }
             AppEvent::Tray(TrayAction::Restart) => self.exit(control, ExitAction::Restart),
             AppEvent::Tray(TrayAction::Quit) => self.exit(control, ExitAction::Quit),
-            AppEvent::Overlay(id, overlay_event) => {
+            AppEvent::Overlay(overlay_event) => {
                 let Some(session) = self.session.as_mut() else {
                     return;
                 };
-                if let Some(outcome) = session.handle_event(id, overlay_event) {
+                if let Some(outcome) = session.handle_event(overlay_event) {
                     self.session = None;
                     if let Err(err) = self.finish_capture(outcome) {
                         error!("{err:#}");

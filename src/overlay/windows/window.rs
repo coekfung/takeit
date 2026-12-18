@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,24 +18,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
-    GetWindowLongPtrW, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, RegisterClassW, SW_HIDE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
 use crate::capture::MonitorGeometry;
-use crate::overlay::{OverlayEvent, OverlayKey, SurfaceId};
+use crate::overlay::{OverlayEvent, OverlayKey};
 
-type EventCallback = Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>;
+type EventCallback = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
 
 struct WindowState {
-    surface_id: SurfaceId,
     scale_factor: f32,
     on_event: EventCallback,
     tracking_mouse: AtomicBool,
@@ -48,11 +46,7 @@ pub(super) struct WinWindow {
 }
 
 impl WinWindow {
-    pub(super) fn new(
-        surface_id: SurfaceId,
-        geometry: MonitorGeometry,
-        on_event: EventCallback,
-    ) -> Result<Self> {
+    pub(super) fn new(geometry: MonitorGeometry, on_event: EventCallback) -> Result<Self> {
         let class_name = to_wide(OsStr::new("TakeItOverlayWindow"));
         let title = to_wide(OsStr::new("TakeIt"));
         let hinstance =
@@ -87,7 +81,6 @@ impl WinWindow {
 
         let cursor = load_cursor(CursorIcon::Crosshair);
         let state = Box::into_raw(Box::new(WindowState {
-            surface_id,
             scale_factor: geometry.scale_factor.max(1.0),
             on_event,
             tracking_mouse: AtomicBool::new(false),
@@ -133,18 +126,10 @@ impl WinWindow {
         }
     }
 
-    pub(super) fn request_redraw(&self) {
+    pub(super) fn focus(&self) {
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
-    pub(super) fn focus(&self, force: bool) {
-        unsafe {
-            if force || GetForegroundWindow() != self.hwnd {
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(Some(self.hwnd));
-            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
         }
     }
 
@@ -181,14 +166,13 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_CLOSE => {
-            (state.on_event)(state.surface_id, OverlayEvent::CloseRequested);
+            (state.on_event)(OverlayEvent::CloseRequested);
             LRESULT(0)
         }
         WM_PAINT => {
             unsafe {
                 let _ = ValidateRect(Some(hwnd), None);
             }
-            (state.on_event)(state.surface_id, OverlayEvent::RedrawRequested);
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -199,11 +183,11 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETFOCUS => {
-            (state.on_event)(state.surface_id, OverlayEvent::Focused(true));
+            (state.on_event)(OverlayEvent::Focused(true));
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            (state.on_event)(state.surface_id, OverlayEvent::Focused(false));
+            (state.on_event)(OverlayEvent::Focused(false));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -217,15 +201,14 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     let _ = TrackMouseEvent(&mut tme);
                 }
-                (state.on_event)(state.surface_id, OverlayEvent::PointerEntered);
             }
             let (x, y) = unpack_pos(lparam, state.scale_factor);
-            (state.on_event)(state.surface_id, OverlayEvent::PointerMoved { x, y });
+            (state.on_event)(OverlayEvent::PointerMoved { x, y });
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.store(false, Ordering::Release);
-            (state.on_event)(state.surface_id, OverlayEvent::PointerLeft);
+            (state.on_event)(OverlayEvent::PointerLeft);
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -259,7 +242,7 @@ unsafe extern "system" fn wnd_proc(
                 None
             };
             if let Some(key) = key {
-                (state.on_event)(state.surface_id, OverlayEvent::KeyDown { key });
+                (state.on_event)(OverlayEvent::KeyDown { key });
             }
             LRESULT(0)
         }
@@ -269,15 +252,12 @@ unsafe extern "system" fn wnd_proc(
 
 fn emit_button(state: &WindowState, lparam: LPARAM, button: PointerButton, pressed: bool) {
     let (x, y) = unpack_pos(lparam, state.scale_factor);
-    (state.on_event)(
-        state.surface_id,
-        OverlayEvent::PointerButton {
-            x,
-            y,
-            button,
-            pressed,
-        },
-    );
+    (state.on_event)(OverlayEvent::PointerButton {
+        x,
+        y,
+        button,
+        pressed,
+    });
 }
 
 fn unpack_pos(lparam: LPARAM, scale_factor: f32) -> (f32, f32) {

@@ -13,6 +13,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{
     CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationStopAlertLevel,
 };
+use objc2_core_graphics::CGEvent;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString, NSURL};
 use rust_i18n::t;
 
@@ -168,6 +169,12 @@ fn stop_app(mtm: MainThreadMarker) {
     {
         app.postEvent_atStart(&event, true);
     }
+}
+
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let event = CGEvent::new(None)?;
+    let pt = CGEvent::location(Some(&event));
+    Some((pt.x.floor() as i32, pt.y.floor() as i32))
 }
 
 pub fn log_dir() -> Result<PathBuf> {

@@ -16,9 +16,6 @@ pub use macos::MacOverlay as NativeOverlay;
 #[cfg(target_os = "windows")]
 pub use windows::WinOverlay as NativeOverlay;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SurfaceId(pub usize);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKey {
     Escape,
@@ -37,7 +34,6 @@ pub enum OverlayEvent {
         button: PointerButton,
         pressed: bool,
     },
-    PointerEntered,
     PointerLeft,
     KeyDown {
         key: OverlayKey,
@@ -60,14 +56,12 @@ pub trait OverlayBackend: Sized {
 
     fn new(
         resources: &mut Self::Resources,
-        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
+        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
     ) -> Result<Self>;
-    fn add_surface(&mut self, monitor: &CapturedMonitor) -> Result<()>;
+    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()>;
 
     fn present(&self);
-    fn request_redraw(&self, id: SurfaceId);
-    fn focus(&self, id: SurfaceId, force: bool);
-    fn set_cursor(&mut self, id: SurfaceId, cursor: CursorIcon);
-    fn reset_cursors(&mut self);
-    fn render(&mut self, id: SurfaceId, frame: OverlayFrame) -> Result<()>;
+    fn request_redraw(&self);
+    fn set_cursor(&mut self, cursor: CursorIcon);
+    fn render(&mut self, frame: OverlayFrame) -> Result<()>;
 }

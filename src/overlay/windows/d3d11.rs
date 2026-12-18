@@ -31,7 +31,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3, IDXGISurface};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory, IDXGIOutput, IDXGISurface,
+};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::core::{Interface, PCSTR, s};
 
 use crate::capture::MonitorGeometry;
@@ -255,6 +258,31 @@ impl D3d11Renderer {
             textures: HashMap::new(),
             gpu,
         })
+    }
+
+    pub(super) fn find_output(&self, geometry: MonitorGeometry) -> Option<IDXGIOutput> {
+        let pt = POINT {
+            x: geometry.x + (geometry.pixel_width as i32) / 2,
+            y: geometry.y + (geometry.pixel_height as i32) / 2,
+        };
+        let hmonitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let dxgi_device: IDXGIDevice = self.gpu.device.cast().ok()?;
+        let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+        let factory: IDXGIFactory = unsafe { adapter.GetParent() }.ok()?;
+        let mut adapter_idx = 0;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters(adapter_idx) } {
+            let mut output_idx = 0;
+            while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+                if let Ok(desc) = unsafe { output.GetDesc() }
+                    && desc.Monitor == hmonitor
+                {
+                    return Some(output);
+                }
+                output_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        None
     }
 
     pub(super) fn create_target(

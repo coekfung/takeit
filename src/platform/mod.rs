@@ -4,9 +4,9 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "macos")]
-pub use macos::{AppProxy, log_dir, open_dir, run_app, show_error};
+pub use macos::{AppProxy, cursor_position, log_dir, open_dir, run_app, show_error};
 #[cfg(target_os = "windows")]
-pub use windows::{AppProxy, log_dir, open_dir, run_app, show_error};
+pub use windows::{AppProxy, cursor_position, log_dir, open_dir, run_app, show_error};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit currently supports macOS and Windows");

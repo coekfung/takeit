@@ -4,6 +4,8 @@ use anyhow::{Context, Result, anyhow};
 use tracing::trace;
 use xcap::Monitor;
 
+use crate::platform;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
     pub x: u32,
@@ -42,40 +44,13 @@ pub struct CapturedMonitor {
     pub rgba: Vec<u8>,
 }
 
-pub fn capture_all(tx: Sender<Result<CapturedMonitor>>) {
-    trace!("capturing monitors");
-    let monitors = match Monitor::all().context("failed to enumerate monitors") {
-        Ok(monitors) if !monitors.is_empty() => monitors,
-        Ok(_) => {
-            let _ = tx.send(Err(anyhow!("no active monitors found")));
-            return;
-        }
-        Err(err) => {
-            let _ = tx.send(Err(err));
-            return;
-        }
-    };
-
-    let mut count = 0usize;
-    for monitor in monitors {
-        match capture_monitor(monitor) {
-            Ok(captured) => {
-                count += 1;
-                if tx.send(Ok(captured)).is_err() {
-                    return;
-                }
-            }
-            Err(err) => {
-                let _ = tx.send(Err(err));
-                return;
-            }
-        }
-    }
-
-    trace!(count, "captured monitors");
+pub fn capture_current(tx: Sender<Result<CapturedMonitor>>) {
+    let _ = tx.send(capture_cursor_monitor());
 }
 
-fn capture_monitor(monitor: Monitor) -> Result<CapturedMonitor> {
+fn capture_cursor_monitor() -> Result<CapturedMonitor> {
+    trace!("capturing active monitor");
+    let monitor = current_monitor()?;
     let id = monitor.id().context("failed to read monitor id")?;
     let x = monitor.x().context("failed to read monitor x")?;
     let y = monitor.y().context("failed to read monitor y")?;
@@ -105,7 +80,7 @@ fn capture_monitor(monitor: Monitor) -> Result<CapturedMonitor> {
         pixel_width,
         pixel_height,
         bytes = image.len(),
-        "monitor"
+        "captured monitor"
     );
 
     Ok(CapturedMonitor {
@@ -119,4 +94,23 @@ fn capture_monitor(monitor: Monitor) -> Result<CapturedMonitor> {
         },
         rgba: image.into_raw(),
     })
+}
+
+fn current_monitor() -> Result<Monitor> {
+    if let Some((x, y)) = platform::cursor_position()
+        && let Ok(monitor) = Monitor::from_point(x, y)
+    {
+        return Ok(monitor);
+    }
+    let mut monitors = Monitor::all().context("failed to enumerate monitors")?;
+    if let Some(idx) = monitors
+        .iter()
+        .position(|m| m.is_primary().unwrap_or(false))
+    {
+        return Ok(monitors.swap_remove(idx));
+    }
+    monitors
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no active monitors found"))
 }

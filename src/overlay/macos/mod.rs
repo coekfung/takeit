@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use egui::CursorIcon;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSApplication, NSEvent};
+use objc2_app_kit::NSApplication;
 use objc2_foundation::MainThreadMarker;
 use objc2_metal::MTLTexture;
 use tracing::trace;
@@ -15,7 +15,7 @@ use tracing::trace;
 use crate::capture::{CapturedMonitor, MonitorGeometry};
 use crate::overlay::macos::metal::MetalRenderer;
 use crate::overlay::macos::window::MacWindow;
-use crate::overlay::{OverlayBackend, OverlayEvent, OverlayFrame, SurfaceId};
+use crate::overlay::{OverlayBackend, OverlayEvent, OverlayFrame};
 
 struct MacSurface {
     geometry: MonitorGeometry,
@@ -26,13 +26,13 @@ struct MacSurface {
 pub struct MacOverlay {
     mtm: MainThreadMarker,
     renderer: MetalRenderer,
-    on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
-    surfaces: Vec<MacSurface>,
+    on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
+    surface: Option<MacSurface>,
 }
 
 impl Drop for MacOverlay {
     fn drop(&mut self) {
-        for surface in &self.surfaces {
+        if let Some(surface) = &self.surface {
             surface.window.close();
         }
         NSApplication::sharedApplication(self.mtm).hide(None);
@@ -44,7 +44,7 @@ impl OverlayBackend for MacOverlay {
 
     fn new(
         _: &mut Self::Resources,
-        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
+        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
     ) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
         let renderer = MetalRenderer::new()?;
@@ -53,12 +53,11 @@ impl OverlayBackend for MacOverlay {
             mtm,
             renderer,
             on_event,
-            surfaces: Vec::new(),
+            surface: None,
         })
     }
 
-    fn add_surface(&mut self, monitor: &CapturedMonitor) -> Result<()> {
-        let id = SurfaceId(self.surfaces.len());
+    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
         let geom = monitor.geometry;
         let screenshot =
             self.renderer
@@ -66,21 +65,23 @@ impl OverlayBackend for MacOverlay {
         trace!(id = geom.id, "screenshot uploaded");
         let window = MacWindow::new(
             self.mtm,
-            id,
             geom,
             self.renderer.device(),
             Arc::clone(&self.on_event),
         )?;
-        self.surfaces.push(MacSurface {
+        self.surface = Some(MacSurface {
             geometry: geom,
             window,
             screenshot,
         });
-        trace!(id = geom.id, "macOS overlay surface added");
+        trace!(id = geom.id, "macOS overlay surface attached");
         Ok(())
     }
 
     fn present(&self) {
+        let Some(surface) = &self.surface else {
+            return;
+        };
         let app = NSApplication::sharedApplication(self.mtm);
         app.unhideWithoutActivation();
         // Cooperative `NSApplication::activate` can be ignored when stealing focus from another
@@ -88,48 +89,24 @@ impl OverlayBackend for MacOverlay {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
 
-        for surface in &self.surfaces {
-            surface.window.window.orderFrontRegardless();
-        }
+        surface.window.window.orderFrontRegardless();
+        surface.window.focus();
+    }
 
-        let cursor = NSEvent::mouseLocation();
-        let target = self
-            .surfaces
-            .iter()
-            .find(|s| s.window.window.contains_screen_point(cursor))
-            .or_else(|| self.surfaces.first());
-
-        if let Some(surface) = target {
-            surface.window.focus(true);
+    fn request_redraw(&self) {
+        if let Some(surface) = &self.surface {
+            surface.window.view.request_redraw();
         }
     }
 
-    fn request_redraw(&self, id: SurfaceId) {
-        if let Some(surface) = self.surfaces.get(id.0) {
-            surface.window.view.emit(OverlayEvent::RedrawRequested);
-        }
-    }
-
-    fn focus(&self, id: SurfaceId, force: bool) {
-        if let Some(surface) = self.surfaces.get(id.0) {
-            surface.window.focus(force);
-        }
-    }
-
-    fn set_cursor(&mut self, id: SurfaceId, cursor: CursorIcon) {
-        if let Some(surface) = self.surfaces.get(id.0) {
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        if let Some(surface) = &self.surface {
             surface.window.view.set_cursor(cursor);
         }
     }
 
-    fn reset_cursors(&mut self) {
-        for surface in &self.surfaces {
-            surface.window.view.set_cursor(CursorIcon::Default);
-        }
-    }
-
-    fn render(&mut self, id: SurfaceId, mut frame: OverlayFrame) -> Result<()> {
-        let Some(surface) = self.surfaces.get(id.0) else {
+    fn render(&mut self, mut frame: OverlayFrame) -> Result<()> {
+        let Some(surface) = &self.surface else {
             frame.textures_delta.clear();
             return Ok(());
         };
