@@ -457,10 +457,10 @@ fn show_context_menu(hwnd: HWND, state: &WindowState, x: i32, y: i32) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    let copy_label = to_wide(OsStr::new(&t!("pin.copy")));
-    let save_label = to_wide(OsStr::new(&t!("pin.save")));
-    let reset_label = to_wide(OsStr::new(&t!("pin.reset_size")));
-    let close_label = to_wide(OsStr::new(&t!("pin.close")));
+    let copy_label = to_wide(OsStr::new(t!("pin.copy").as_ref()));
+    let save_label = to_wide(OsStr::new(t!("pin.save").as_ref()));
+    let reset_label = to_wide(OsStr::new(t!("pin.reset_size").as_ref()));
+    let close_label = to_wide(OsStr::new(t!("pin.close").as_ref()));
 
     unsafe {
         let _ = AppendMenuW(
