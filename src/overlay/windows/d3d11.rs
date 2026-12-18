@@ -4,7 +4,7 @@ use std::mem::{size_of, size_of_val};
 
 use anyhow::{Context, Result, bail};
 use egui::{ImageData, TextureFilter, TextureId, TextureWrapMode, TexturesDelta};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
@@ -21,17 +21,17 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState,
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11RasterizerState, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionSurface, IDCompositionTarget,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
-    DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
-};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3, IDXGISurface};
 use windows::core::{Interface, PCSTR, s};
 
 use crate::capture::MonitorGeometry;
@@ -48,8 +48,8 @@ struct EguiUniforms {
 }
 
 pub(super) struct D3d11Target {
-    swap_chain: IDXGISwapChain1,
-    rtv: ID3D11RenderTargetView,
+    _target: IDCompositionTarget,
+    surface: IDCompositionSurface,
     screenshot_srv: ID3D11ShaderResourceView,
     width: u32,
     height: u32,
@@ -62,9 +62,7 @@ struct EguiTexture {
 }
 
 pub(super) struct D3d11Renderer {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    factory: IDXGIFactory2,
+    composition: IDCompositionDevice,
     bg_vs: ID3D11VertexShader,
     bg_ps: ID3D11PixelShader,
     egui_vs: ID3D11VertexShader,
@@ -77,10 +75,32 @@ pub(super) struct D3d11Renderer {
     nearest_sampler: ID3D11SamplerState,
     samplers: HashMap<SamplerKey, ID3D11SamplerState>,
     textures: HashMap<TextureId, EguiTexture>,
+    // Drop the pipeline and textures before trimming the device.
+    gpu: D3d11Device,
 }
 
-impl D3d11Renderer {
-    pub(super) fn new() -> Result<Self> {
+pub(super) type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
+
+struct D3d11Device {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+impl D3d11Device {
+    fn acquire(cache: &mut DeviceCache) -> Result<Self> {
+        if let Some((device, context)) = cache.clone() {
+            match unsafe { device.GetDeviceRemovedReason() } {
+                Ok(()) => {
+                    tracing::trace!("reusing D3D11 device");
+                    return Ok(Self { device, context });
+                }
+                Err(err) => {
+                    tracing::warn!("recreating lost D3D11 device: {err}");
+                    *cache = None;
+                }
+            }
+        }
+
         let mut device = None;
         let mut context = None;
         let levels = [D3D_FEATURE_LEVEL_11_0];
@@ -100,21 +120,53 @@ impl D3d11Renderer {
         .context("failed to create D3D11 device")?;
         let device = device.context("D3D11 device missing")?;
         let context = context.context("D3D11 context missing")?;
+        if device.cast::<IDXGIDevice3>().is_ok() {
+            *cache = Some((device.clone(), context.clone()));
+        }
+        tracing::trace!("created D3D11 hardware device");
+        Ok(Self { device, context })
+    }
+}
+
+impl Drop for D3d11Device {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
+    }
+}
+
+impl Drop for D3d11Renderer {
+    fn drop(&mut self) {
+        // Commit the released targets before trimming the cached D3D11 device.
+        if let Err(err) = unsafe { self.composition.Commit() } {
+            tracing::warn!("failed to release DirectComposition targets: {err}");
+        }
+    }
+}
+
+impl D3d11Renderer {
+    pub(super) fn new(cache: &mut DeviceCache) -> Result<Self> {
+        let gpu = D3d11Device::acquire(cache)?;
+        let device = &gpu.device;
 
         let dxgi_device: IDXGIDevice = device.cast().context("failed to query IDXGIDevice")?;
-        let adapter = unsafe { dxgi_device.GetAdapter() }.context("failed to get DXGI adapter")?;
-        let factory: IDXGIFactory2 =
-            unsafe { adapter.GetParent() }.context("failed to get IDXGIFactory2")?;
+        let composition: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
+            .context("failed to create DirectComposition device")?;
 
         let bg_vs_blob = compile_shader("bg_vs\0", "vs_5_0\0")?;
         let bg_ps_blob = compile_shader("bg_fs\0", "ps_5_0\0")?;
         let egui_vs_blob = compile_shader("egui_vs\0", "vs_5_0\0")?;
         let egui_ps_blob = compile_shader("egui_fs\0", "ps_5_0\0")?;
 
-        let bg_vs = create_vs(&device, &bg_vs_blob)?;
-        let bg_ps = create_ps(&device, &bg_ps_blob)?;
-        let egui_vs = create_vs(&device, &egui_vs_blob)?;
-        let egui_ps = create_ps(&device, &egui_ps_blob)?;
+        let bg_vs = create_vs(device, &bg_vs_blob)?;
+        let bg_ps = create_ps(device, &bg_ps_blob)?;
+        let egui_vs = create_vs(device, &egui_vs_blob)?;
+        let egui_ps = create_ps(device, &egui_ps_blob)?;
 
         let input_desc = [
             D3D11_INPUT_ELEMENT_DESC {
@@ -183,14 +235,12 @@ impl D3d11Renderer {
             .context("failed to create D3D11 rasterizer state")?;
         let rasterizer = rasterizer.context("D3D11 rasterizer state missing")?;
 
-        let bg_cb = create_constant_buffer(&device, size_of::<BgUniforms>() as u32)?;
-        let egui_cb = create_constant_buffer(&device, size_of::<EguiUniforms>() as u32)?;
-        let nearest_sampler = create_sampler(&device, SamplerKey::NEAREST_CLAMP)?;
+        let bg_cb = create_constant_buffer(device, size_of::<BgUniforms>() as u32)?;
+        let egui_cb = create_constant_buffer(device, size_of::<EguiUniforms>() as u32)?;
+        let nearest_sampler = create_sampler(device, SamplerKey::NEAREST_CLAMP)?;
 
         Ok(Self {
-            device,
-            context,
-            factory,
+            composition,
             bg_vs,
             bg_ps,
             egui_vs,
@@ -203,6 +253,7 @@ impl D3d11Renderer {
             nearest_sampler,
             samplers: HashMap::new(),
             textures: HashMap::new(),
+            gpu,
         })
     }
 
@@ -213,45 +264,51 @@ impl D3d11Renderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<D3d11Target> {
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width,
-            Height: height,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            ..Default::default()
-        };
-        let swap_chain = unsafe {
-            self.factory
-                .CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)
+        let device = &self.gpu.device;
+        let target = unsafe { self.composition.CreateTargetForHwnd(hwnd, true) }
+            .context("failed to create DirectComposition target")?;
+        let surface = unsafe {
+            self.composition.CreateSurface(
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_IGNORE,
+            )
         }
-        .context("failed to create DXGI swap chain")?;
-
-        let back_buffer: ID3D11Texture2D =
-            unsafe { swap_chain.GetBuffer(0) }.context("failed to get swap chain back buffer")?;
-        let mut rtv = None;
+        .context("failed to create DirectComposition surface")?;
         unsafe {
-            self.device
-                .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+            let visual = self.composition.CreateVisual()?;
+            visual.SetContent(&surface)?;
+            target.SetRoot(&visual)?;
         }
-        .context("failed to create render target view")?;
-        let rtv = rtv.context("render target view missing")?;
 
-        let (_, screenshot_srv) = create_rgba_texture(&self.device, width, height, rgba)?;
+        let (_, screenshot_srv) = create_rgba_texture(device, width, height, rgba)?;
 
         Ok(D3d11Target {
-            swap_chain,
-            rtv,
+            _target: target,
+            surface,
             screenshot_srv,
             width,
             height,
         })
+    }
+
+    fn draw_surface(
+        &self,
+        surface: &IDCompositionSurface,
+        draw: impl FnOnce(IDXGISurface, POINT) -> Result<()>,
+    ) -> Result<()> {
+        let mut origin = POINT::default();
+        let update = unsafe { surface.BeginDraw(None, &mut origin) }
+            .context("failed to begin DirectComposition draw")?;
+        let result = draw(update, origin);
+        unsafe {
+            self.gpu.context.OMSetRenderTargets(None, None);
+            surface.EndDraw()
+        }
+        .context("failed to end DirectComposition draw")?;
+        result?;
+        unsafe { self.composition.Commit() }.context("failed to commit DirectComposition frame")
     }
 
     pub(super) fn render(
@@ -265,64 +322,58 @@ impl D3d11Renderer {
             return Err(err);
         }
 
-        let result = (|| -> Result<()> {
+        let result = self.draw_surface(&target.surface, |update, origin| {
+            let context = &self.gpu.context;
+            let back_buffer: ID3D11Texture2D = update.cast()?;
+            let mut rtv = None;
+            unsafe {
+                self.gpu
+                    .device
+                    .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+            }
+            .context("failed to create render target view")?;
+            let rtv = rtv.context("render target view missing")?;
             let (logical_w, logical_h) = geometry.logical_size();
             let bg_uniforms = BgUniforms::new(
                 [logical_w, logical_h],
                 frame.dim_opacity,
                 frame.selection_rect,
             );
-            update_dynamic_buffer(&self.context, &self.bg_cb, &bg_uniforms)?;
+            update_dynamic_buffer(context, &self.bg_cb, &bg_uniforms)?;
 
             let viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
+                TopLeftX: origin.x as f32,
+                TopLeftY: origin.y as f32,
                 Width: target.width as f32,
                 Height: target.height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             let full_scissor = RECT {
-                left: 0,
-                top: 0,
-                right: target.width as i32,
-                bottom: target.height as i32,
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + target.width as i32,
+                bottom: origin.y + target.height as i32,
             };
 
             unsafe {
-                self.context
-                    .OMSetRenderTargets(Some(&[Some(target.rtv.clone())]), None);
-                self.context.RSSetViewports(Some(&[viewport]));
-                self.context.RSSetState(&self.rasterizer);
-                self.context.RSSetScissorRects(Some(&[full_scissor]));
-                self.context.OMSetBlendState(None, None, u32::MAX);
-                self.context
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                self.context.IASetInputLayout(None);
-                self.context.VSSetShader(&self.bg_vs, None);
-                self.context.PSSetShader(&self.bg_ps, None);
-                self.context
-                    .PSSetConstantBuffers(0, Some(&[Some(self.bg_cb.clone())]));
-                self.context
-                    .PSSetShaderResources(0, Some(&[Some(target.screenshot_srv.clone())]));
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(self.nearest_sampler.clone())]));
-                self.context.Draw(3, 0);
+                context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+                context.RSSetViewports(Some(&[viewport]));
+                context.RSSetState(&self.rasterizer);
+                context.RSSetScissorRects(Some(&[full_scissor]));
+                context.OMSetBlendState(None, None, u32::MAX);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.IASetInputLayout(None);
+                context.VSSetShader(&self.bg_vs, None);
+                context.PSSetShader(&self.bg_ps, None);
+                context.PSSetConstantBuffers(0, Some(&[Some(self.bg_cb.clone())]));
+                context.PSSetShaderResources(0, Some(&[Some(target.screenshot_srv.clone())]));
+                context.PSSetSamplers(0, Some(&[Some(self.nearest_sampler.clone())]));
+                context.Draw(3, 0);
             }
 
-            self.draw_egui(
-                target.width,
-                target.height,
-                [logical_w, logical_h],
-                frame.pixels_per_point,
-                &frame.primitives,
-            )?;
-
-            unsafe {
-                let _ = target.swap_chain.Present(1, DXGI_PRESENT(0));
-            }
-            Ok(())
-        })();
+            self.draw_egui(target, [logical_w, logical_h], &frame, origin)
+        });
 
         for id in frame.textures_delta.free.drain() {
             self.textures.remove(&id);
@@ -332,24 +383,29 @@ impl D3d11Renderer {
 
     fn draw_egui(
         &self,
-        fb_width: u32,
-        fb_height: u32,
+        target: &D3d11Target,
         screen_size: [f32; 2],
-        pixels_per_point: f32,
-        primitives: &[egui::ClippedPrimitive],
+        frame: &OverlayFrame,
+        origin: POINT,
     ) -> Result<()> {
-        let batch = EguiBatch::build(primitives, pixels_per_point, fb_width, fb_height);
+        let batch = EguiBatch::build(
+            &frame.primitives,
+            frame.pixels_per_point,
+            target.width,
+            target.height,
+        );
         if batch.draws.is_empty() {
             return Ok(());
         }
 
+        let context = &self.gpu.context;
         let vb = create_immutable_buffer(
-            &self.device,
+            &self.gpu.device,
             D3D11_BIND_VERTEX_BUFFER.0 as u32,
             &batch.vertices,
         )?;
         let ib = create_immutable_buffer(
-            &self.device,
+            &self.gpu.device,
             D3D11_BIND_INDEX_BUFFER.0 as u32,
             &batch.indices,
         )?;
@@ -358,21 +414,18 @@ impl D3d11Renderer {
             screen_size,
             _pad: [0.0; 2],
         };
-        update_dynamic_buffer(&self.context, &self.egui_cb, &uniforms)?;
+        update_dynamic_buffer(context, &self.egui_cb, &uniforms)?;
 
         let stride = size_of::<GpuVertex>() as u32;
         let offset = 0u32;
         unsafe {
-            self.context
-                .OMSetBlendState(&self.blend_state, None, u32::MAX);
-            self.context.IASetInputLayout(&self.egui_layout);
-            self.context
-                .IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
-            self.context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
-            self.context.VSSetShader(&self.egui_vs, None);
-            self.context
-                .VSSetConstantBuffers(0, Some(&[Some(self.egui_cb.clone())]));
-            self.context.PSSetShader(&self.egui_ps, None);
+            context.OMSetBlendState(&self.blend_state, None, u32::MAX);
+            context.IASetInputLayout(&self.egui_layout);
+            context.IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
+            context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
+            context.VSSetShader(&self.egui_vs, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.egui_cb.clone())]));
+            context.PSSetShader(&self.egui_ps, None);
         }
 
         for cmd in batch.draws {
@@ -384,18 +437,16 @@ impl D3d11Renderer {
             };
             let [min_x, min_y, max_x, max_y] = cmd.scissor;
             let scissor = RECT {
-                left: min_x as i32,
-                top: min_y as i32,
-                right: max_x as i32,
-                bottom: max_y as i32,
+                left: origin.x + min_x as i32,
+                top: origin.y + min_y as i32,
+                right: origin.x + max_x as i32,
+                bottom: origin.y + max_y as i32,
             };
             unsafe {
-                self.context.RSSetScissorRects(Some(&[scissor]));
-                self.context
-                    .PSSetShaderResources(0, Some(&[Some(entry.srv.clone())]));
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-                self.context.DrawIndexed(
+                context.RSSetScissorRects(Some(&[scissor]));
+                context.PSSetShaderResources(0, Some(&[Some(entry.srv.clone())]));
+                context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                context.DrawIndexed(
                     cmd.index_count as u32,
                     cmd.index_offset as u32,
                     cmd.vertex_offset as i32,
@@ -413,7 +464,7 @@ impl D3d11Renderer {
                 let bytes = color32_as_bytes(image.pixels());
                 let sampler_key = SamplerKey::from(image_delta.options);
                 if !self.samplers.contains_key(&sampler_key) {
-                    let sampler = create_sampler(&self.device, sampler_key)?;
+                    let sampler = create_sampler(&self.gpu.device, sampler_key)?;
                     self.samplers.insert(sampler_key, sampler);
                 }
 
@@ -429,7 +480,7 @@ impl D3d11Renderer {
                         back: 1,
                     };
                     unsafe {
-                        self.context.UpdateSubresource(
+                        self.gpu.context.UpdateSubresource(
                             &existing.texture,
                             0,
                             Some(&region),
@@ -441,7 +492,7 @@ impl D3d11Renderer {
                     existing.sampler_key = sampler_key;
                 } else {
                     let (texture, srv) =
-                        create_rgba_texture(&self.device, width as u32, height as u32, bytes)?;
+                        create_rgba_texture(&self.gpu.device, width as u32, height as u32, bytes)?;
                     self.textures.insert(
                         id,
                         EguiTexture {

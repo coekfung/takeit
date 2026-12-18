@@ -56,7 +56,12 @@ pub struct OverlayFrame {
 }
 
 pub trait OverlayBackend: Sized {
-    fn new(on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>) -> Result<Self>;
+    type Resources: Default;
+
+    fn new(
+        resources: &mut Self::Resources,
+        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
+    ) -> Result<Self>;
     fn add_surface(&mut self, monitor: &CapturedMonitor) -> Result<()>;
 
     fn present(&self);

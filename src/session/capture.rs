@@ -24,9 +24,10 @@ pub struct CaptureSession<B: OverlayBackend> {
 impl<B: OverlayBackend> CaptureSession<B> {
     pub fn open(
         captured: Receiver<Result<CapturedMonitor>>,
+        resources: &mut B::Resources,
         on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
     ) -> Result<Self> {
-        let mut backend = B::new(on_event)?;
+        let mut backend = B::new(resources, on_event)?;
         let mut monitors = Vec::new();
         for item in captured {
             let monitor = item.context("failed to capture screen")?;

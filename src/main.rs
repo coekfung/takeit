@@ -25,7 +25,7 @@ use tracing::{error, info};
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{NativeOverlay, OverlayEvent, SurfaceId};
+use crate::overlay::{NativeOverlay, OverlayBackend, OverlayEvent, SurfaceId};
 use crate::platform::{AppHandler, AppProxy, LoopControl};
 use crate::session::{CaptureOutcome, CaptureSession};
 use crate::tray::{Tray, TrayAction};
@@ -48,6 +48,7 @@ struct App {
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
     session: Option<CaptureSession<NativeOverlay>>,
+    overlay_resources: <NativeOverlay as OverlayBackend>::Resources,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
 }
@@ -59,6 +60,7 @@ impl App {
             hotkeys: None,
             tray: None,
             session: None,
+            overlay_resources: Default::default(),
             exit_action: ExitAction::Quit,
             fatal_error: None,
         }
@@ -78,6 +80,7 @@ impl App {
         let event_proxy = proxy.clone();
         let session = CaptureSession::<NativeOverlay>::open(
             rx,
+            &mut self.overlay_resources,
             Arc::new(move |id, event| event_proxy.send(AppEvent::Overlay(id, event))),
         )
         .context("failed to open overlay")?;

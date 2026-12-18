@@ -40,7 +40,12 @@ impl Drop for MacOverlay {
 }
 
 impl OverlayBackend for MacOverlay {
-    fn new(on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>) -> Result<Self> {
+    type Resources = ();
+
+    fn new(
+        _: &mut Self::Resources,
+        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
+    ) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
         let renderer = MetalRenderer::new()?;
         trace!("Metal renderer initialized");

@@ -14,14 +14,15 @@ use crate::overlay::{OverlayBackend, OverlayEvent, OverlayFrame, SurfaceId};
 
 struct WinSurface {
     geometry: MonitorGeometry,
-    window: WinWindow,
     target: D3d11Target,
+    window: WinWindow,
 }
 
 pub struct WinOverlay {
-    renderer: D3d11Renderer,
     on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
     surfaces: Vec<WinSurface>,
+    // Drop all targets before the renderer commits their removal.
+    renderer: D3d11Renderer,
 }
 
 impl Drop for WinOverlay {
@@ -33,13 +34,16 @@ impl Drop for WinOverlay {
 }
 
 impl OverlayBackend for WinOverlay {
-    fn new(on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>) -> Result<Self> {
-        let renderer = D3d11Renderer::new()?;
-        trace!("D3D11 renderer initialized");
+    type Resources = d3d11::DeviceCache;
+
+    fn new(
+        resources: &mut Self::Resources,
+        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
+    ) -> Result<Self> {
         Ok(Self {
-            renderer,
             on_event,
             surfaces: Vec::new(),
+            renderer: D3d11Renderer::new(resources)?,
         })
     }
 
@@ -55,8 +59,8 @@ impl OverlayBackend for WinOverlay {
         )?;
         self.surfaces.push(WinSurface {
             geometry: geom,
-            window,
             target,
+            window,
         });
         trace!(id = geom.id, "Windows overlay surface added");
         Ok(())
