@@ -10,9 +10,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
-use crate::capture::CapturedMonitor;
+use crate::capture::{CapturedMonitor, PixelRect};
 use crate::config::ImageFormat;
-use crate::overlay::PixelRect;
 
 const JPEG_QUALITY: u8 = 90;
 
@@ -34,26 +33,21 @@ pub fn crop(monitor: &CapturedMonitor, region: PixelRect) -> Result<CroppedImage
         .y
         .checked_add(region.height)
         .context("crop region y overflow")?;
-    if end_x > monitor.pixel_width || end_y > monitor.pixel_height {
-        bail!(
-            "crop region {:?} exceeds monitor {}x{}",
-            region,
-            monitor.pixel_width,
-            monitor.pixel_height
-        );
+    let pixel_width = monitor.geometry.pixel_width;
+    let pixel_height = monitor.geometry.pixel_height;
+    if end_x > pixel_width || end_y > pixel_height {
+        bail!("crop region {region:?} exceeds monitor {pixel_width}x{pixel_height}");
     }
 
-    let expected_len = monitor.pixel_width as usize * monitor.pixel_height as usize * 4;
+    let expected_len = pixel_width as usize * pixel_height as usize * 4;
     if monitor.rgba.len() != expected_len {
         bail!(
-            "monitor buffer size {} does not match {}x{} RGBA",
+            "monitor buffer size {} does not match {pixel_width}x{pixel_height} RGBA",
             monitor.rgba.len(),
-            monitor.pixel_width,
-            monitor.pixel_height
         );
     }
 
-    let src_stride = monitor.pixel_width as usize * 4;
+    let src_stride = pixel_width as usize * 4;
     let dst_stride = region.width as usize * 4;
     let x_byte = region.x as usize * 4;
     let mut rgba = Vec::with_capacity(dst_stride * region.height as usize);
@@ -151,13 +145,14 @@ mod tests {
             }
         }
         CapturedMonitor {
-            id: 1,
-            x: 0,
-            y: 0,
-            width: 4,
-            height: 3,
-            pixel_width: 4,
-            pixel_height: 3,
+            geometry: crate::capture::MonitorGeometry {
+                id: 1,
+                x: 0,
+                y: 0,
+                pixel_width: 4,
+                pixel_height: 3,
+                scale_factor: 1.0,
+            },
             rgba,
         }
     }

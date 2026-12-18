@@ -1,11 +1,10 @@
 use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Margin, Order,
-    PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2, pos2, vec2,
+    PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::overlay::selection::{Handle, SelectionState};
+use crate::ui::selection::{Handle, SelectionState};
 
-const DIM_ALPHA: u8 = 96;
 const ACCENT: Color32 = Color32::from_rgb(3, 105, 161);
 const BORDER_WIDTH: f32 = 1.5;
 const HANDLE_RADIUS: f32 = 3.5;
@@ -28,29 +27,16 @@ pub enum ToolbarAction {
     Cancel,
 }
 
-pub fn draw_overlay(
+pub fn draw_hud(
     ui: &mut Ui,
-    texture_id: TextureId,
     pixel_size: (u32, u32),
-    dim_opacity: f32,
     selection: Option<&mut SelectionState>,
 ) -> Option<ToolbarAction> {
     let bounds = ui.max_rect();
     let painter = ui.painter();
-    let dim_alpha = (f32::from(DIM_ALPHA) * dim_opacity.clamp(0.0, 1.0)).round() as u8;
-
-    painter.image(
-        texture_id,
-        bounds,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
 
     let Some(selection) = selection else {
         ui.ctx().set_cursor_icon(CursorIcon::Default);
-        if dim_alpha > 0 {
-            painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(dim_alpha));
-        }
         return None;
     };
 
@@ -88,7 +74,6 @@ pub fn draw_overlay(
     ui.ctx().set_cursor_icon(selection.cursor_for(hover_pos));
 
     if let Some(sel_rect) = selection.rect() {
-        draw_dim_around(painter, bounds, sel_rect, dim_alpha);
         draw_selection_chrome(painter, sel_rect);
         if let Some(px) = selection.pixel_rect(bounds, pixel_size.0, pixel_size.1) {
             draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
@@ -96,8 +81,6 @@ pub fn draw_overlay(
         if !selection.is_dragging() {
             return show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds);
         }
-    } else if dim_alpha > 0 {
-        painter.rect_filled(bounds, 0.0, Color32::from_black_alpha(dim_alpha));
     }
 
     None
@@ -198,41 +181,6 @@ fn toolbar_divider(ui: &mut Ui) {
         ],
         Stroke::new(1.0, HUD_BORDER),
     );
-}
-
-fn draw_dim_around(painter: &egui::Painter, bounds: Rect, sel: Rect, dim_alpha: u8) {
-    if dim_alpha == 0 {
-        return;
-    }
-    let dim = Color32::from_black_alpha(dim_alpha);
-    if sel.min.y > bounds.min.y {
-        painter.rect_filled(
-            Rect::from_min_max(bounds.min, pos2(bounds.max.x, sel.min.y)),
-            0.0,
-            dim,
-        );
-    }
-    if sel.max.y < bounds.max.y {
-        painter.rect_filled(
-            Rect::from_min_max(pos2(bounds.min.x, sel.max.y), bounds.max),
-            0.0,
-            dim,
-        );
-    }
-    if sel.min.x > bounds.min.x {
-        painter.rect_filled(
-            Rect::from_min_max(pos2(bounds.min.x, sel.min.y), pos2(sel.min.x, sel.max.y)),
-            0.0,
-            dim,
-        );
-    }
-    if sel.max.x < bounds.max.x {
-        painter.rect_filled(
-            Rect::from_min_max(pos2(sel.max.x, sel.min.y), pos2(bounds.max.x, sel.max.y)),
-            0.0,
-            dim,
-        );
-    }
 }
 
 fn draw_selection_chrome(painter: &egui::Painter, sel: Rect) {
@@ -363,7 +311,7 @@ mod tests {
         let mut state = SelectionState::default();
         egui::Context::default()
             .run_ui(input, |ui| {
-                draw_overlay(ui, TextureId::User(1), (800, 600), 1.0, Some(&mut state));
+                draw_hud(ui, (800, 600), Some(&mut state));
             })
             .drop_without_applying_deltas();
 

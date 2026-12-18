@@ -7,33 +7,33 @@ mod hotkey;
 mod logging;
 mod overlay;
 mod platform;
+mod session;
 mod tray;
+mod ui;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
 use tracing::{error, info};
-use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::WindowId;
 
-use crate::capture::CapturedMonitor;
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{CompleteKind, OverlayAction, OverlaySession, PixelRect};
+use crate::overlay::{NativeOverlay, OverlayEvent, SurfaceId};
+use crate::platform::{AppHandler, AppProxy, LoopControl};
+use crate::session::{CaptureOutcome, CaptureSession};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]
 enum AppEvent {
     Hotkey(HotkeyAction),
     Tray(TrayAction),
+    Overlay(SurfaceId, OverlayEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,32 +43,28 @@ enum ExitAction {
 }
 
 struct App {
-    proxy: EventLoopProxy<AppEvent>,
     config: Config,
-    config_dir: PathBuf,
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
-    overlay: Option<OverlaySession>,
+    session: Option<CaptureSession<NativeOverlay>>,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<AppEvent>, config: Config, config_dir: PathBuf) -> Self {
+    fn new(config: Config) -> Self {
         Self {
-            proxy,
             config,
-            config_dir,
             hotkeys: None,
             tray: None,
-            overlay: None,
+            session: None,
             exit_action: ExitAction::Quit,
             fatal_error: None,
         }
     }
 
-    fn start_capture(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        if self.overlay.is_some() {
+    fn start_capture(&mut self, proxy: &AppProxy<AppEvent>) -> Result<()> {
+        if self.session.is_some() {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
@@ -77,20 +73,20 @@ impl App {
         }
 
         let monitors = capture::capture_all().context("failed to capture screen")?;
-        self.overlay =
-            Some(OverlaySession::open(event_loop, monitors).context("failed to open overlay")?);
+        let event_proxy = proxy.clone();
+        let session = CaptureSession::<NativeOverlay>::open(
+            monitors,
+            Arc::new(move |id, event| event_proxy.send(AppEvent::Overlay(id, event))),
+        )
+        .context("failed to open overlay")?;
+        self.session = Some(session);
         Ok(())
     }
 
-    fn export_selection(
-        &self,
-        kind: CompleteKind,
-        monitor: &CapturedMonitor,
-        region: PixelRect,
-    ) -> Result<()> {
-        let image = export::crop(monitor, region).context("failed to crop screenshot")?;
-        match kind {
-            CompleteKind::Copy => {
+    fn finish_capture(&self, outcome: CaptureOutcome) -> Result<()> {
+        match outcome {
+            CaptureOutcome::Cancel => {}
+            CaptureOutcome::Copy(image) => {
                 export::copy_to_clipboard(&image)?;
                 info!(
                     width = image.width,
@@ -98,7 +94,7 @@ impl App {
                     "copied screenshot to clipboard"
                 );
             }
-            CompleteKind::Save => {
+            CaptureOutcome::Save(image) => {
                 let path = export::save_to_dir(&image, &self.config.save_dir, self.config.format)?;
                 info!(
                     path = %path.display(),
@@ -111,30 +107,33 @@ impl App {
         Ok(())
     }
 
-    fn exit(&mut self, event_loop: &ActiveEventLoop, action: ExitAction) {
-        self.exit_action = action;
-        self.overlay = None;
+    fn fail(&mut self, control: &mut LoopControl, err: Error) {
+        self.fatal_error = Some(err);
+        self.session = None;
         self.hotkeys = None;
         self.tray = None;
-        event_loop.exit();
+        control.exit();
+    }
+
+    fn exit(&mut self, control: &mut LoopControl, action: ExitAction) {
+        self.exit_action = action;
+        self.session = None;
+        self.hotkeys = None;
+        self.tray = None;
+        control.exit();
     }
 }
 
-impl ApplicationHandler<AppEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.tray.is_some() {
-            return;
-        }
-
+impl AppHandler<AppEvent> for App {
+    fn on_start(&mut self, proxy: &AppProxy<AppEvent>, control: &mut LoopControl) {
         let bindings = [(HotkeyAction::Capture, self.config.hotkeys.capture.as_str())];
-        let proxy = self.proxy.clone();
+        let hotkey_proxy = proxy.clone();
         let hotkeys = match Hotkeys::register(&bindings, move |action| {
-            let _ = proxy.send_event(AppEvent::Hotkey(action));
+            hotkey_proxy.send(AppEvent::Hotkey(action));
         }) {
             Ok(hotkeys) => hotkeys,
             Err(err) => {
-                self.fatal_error = Some(err);
-                event_loop.exit();
+                self.fail(control, err);
                 return;
             }
         };
@@ -145,27 +144,23 @@ impl ApplicationHandler<AppEvent> for App {
         }
         self.hotkeys = Some(hotkeys);
 
-        let proxy = self.proxy.clone();
+        let tray_proxy = proxy.clone();
         match Tray::new(&shortcuts, move |action| {
-            let _ = proxy.send_event(AppEvent::Tray(action));
+            tray_proxy.send(AppEvent::Tray(action));
         }) {
-            Ok(tray) => self.tray = Some(tray),
-            Err(err) => {
-                self.hotkeys = None;
-                self.fatal_error = Some(err.context("failed to initialize tray"));
-                event_loop.exit();
-                return;
+            Ok(tray) => {
+                self.tray = Some(tray);
+                #[cfg(target_os = "macos")]
+                let _ = ensure_macos_screen_capture_permission(false);
             }
+            Err(err) => self.fail(control, err.context("failed to initialize tray")),
         }
-
-        #[cfg(target_os = "macos")]
-        let _ = ensure_macos_screen_capture_permission(false);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn on_event(&mut self, proxy: &AppProxy<AppEvent>, control: &mut LoopControl, event: AppEvent) {
         match event {
             AppEvent::Hotkey(HotkeyAction::Capture) | AppEvent::Tray(TrayAction::Capture) => {
-                if let Err(err) = self.start_capture(event_loop) {
+                if let Err(err) = self.start_capture(proxy) {
                     error!("{err:#}");
                 }
             }
@@ -183,32 +178,22 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::Tray(TrayAction::OpenConfigDir) => {
-                if let Err(err) = platform::open_dir(&self.config_dir) {
+                let result = Config::dir().and_then(|dir| platform::open_dir(&dir));
+                if let Err(err) = result {
                     error!("failed to open config folder: {err:#}");
                 }
             }
-            AppEvent::Tray(TrayAction::Restart) => self.exit(event_loop, ExitAction::Restart),
-            AppEvent::Tray(TrayAction::Quit) => self.exit(event_loop, ExitAction::Quit),
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(overlay) = self.overlay.as_mut() else {
-            return;
-        };
-        match overlay.handle_window_event(event_loop, id, &event) {
-            OverlayAction::Continue => {}
-            OverlayAction::Cancel => {
-                self.overlay = None;
-            }
-            OverlayAction::Complete {
-                kind,
-                monitor,
-                region,
-            } => {
-                self.overlay = None;
-                if let Err(err) = self.export_selection(kind, &monitor, region) {
-                    error!("{err:#}");
+            AppEvent::Tray(TrayAction::Restart) => self.exit(control, ExitAction::Restart),
+            AppEvent::Tray(TrayAction::Quit) => self.exit(control, ExitAction::Quit),
+            AppEvent::Overlay(id, overlay_event) => {
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
+                if let Some(outcome) = session.handle_event(id, overlay_event) {
+                    self.session = None;
+                    if let Err(err) = self.finish_capture(outcome) {
+                        error!("{err:#}");
+                    }
                 }
             }
         }
@@ -260,25 +245,8 @@ fn restart_self() -> Result<()> {
     Ok(())
 }
 
-fn run(config: Config, config_dir: PathBuf) -> Result<ExitAction> {
-    let mut builder = EventLoop::<AppEvent>::with_user_event();
-
-    #[cfg(target_os = "macos")]
-    {
-        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        builder
-            .with_activation_policy(ActivationPolicy::Accessory)
-            .with_default_menu(false)
-            .with_activate_ignoring_other_apps(false);
-    }
-
-    let event_loop = builder.build().context("failed to create event loop")?;
-    event_loop.set_control_flow(ControlFlow::Wait);
-
-    let mut app = App::new(event_loop.create_proxy(), config, config_dir);
-    event_loop
-        .run_app(&mut app)
-        .context("event loop exited with error")?;
+fn run(config: Config) -> Result<ExitAction> {
+    let app = platform::run_app(App::new(config)).context("event loop exited with error")?;
     if let Some(err) = app.fatal_error {
         return Err(err);
     }
@@ -289,7 +257,7 @@ fn main() -> Result<()> {
     rust_i18n::set_locale(&Language::Auto.resolve());
     install_panic_hook();
 
-    let (config, config_dir) = match Config::load() {
+    let config = match Config::load() {
         Ok(loaded) => loaded,
         Err(err) => {
             let guard = logging::init(LogLevel::default()).ok();
@@ -310,7 +278,7 @@ fn main() -> Result<()> {
         }
     };
 
-    match run(config, config_dir) {
+    match run(config) {
         Ok(ExitAction::Quit) => Ok(()),
         Ok(ExitAction::Restart) => {
             info!("restarting");

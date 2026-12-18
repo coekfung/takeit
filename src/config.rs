@@ -106,7 +106,7 @@ impl Config {
         Ok(dir.join("takeit"))
     }
 
-    pub fn load() -> Result<(Self, PathBuf)> {
+    pub fn load() -> Result<Self> {
         let dir = Self::dir()?;
         let path = dir.join("config.toml");
         if !path.exists() {
@@ -116,14 +116,12 @@ impl Config {
             let raw = config.render_default()?;
             fs::write(&path, raw)
                 .with_context(|| format!("failed to write default config {}", path.display()))?;
-            return Ok((config, dir));
+            return Ok(config);
         }
 
         let content = fs::read_to_string(&path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let config =
-            toml::from_str(&content).map_err(|err| format_parse_error(&path, &content, &err))?;
-        Ok((config, dir))
+        toml::from_str(&content).map_err(|err| format_parse_error(&path, &content, &err))
     }
 
     fn render_default(&self) -> Result<String> {

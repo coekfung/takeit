@@ -1,0 +1,621 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, size_of_val};
+
+use anyhow::{Context, Result, bail};
+use egui::{ImageData, TextureFilter, TextureId, TextureWrapMode, TexturesDelta};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_DEST_ALPHA,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
+    D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+};
+use windows::core::{Interface, PCSTR, s};
+
+use crate::capture::MonitorGeometry;
+use crate::overlay::OverlayFrame;
+use crate::overlay::gpu::{BgUniforms, EguiBatch, GpuVertex, SamplerKey, color32_as_bytes};
+
+const SHADER_SOURCE: &str = include_str!("shader.hlsl");
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EguiUniforms {
+    screen_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+pub(super) struct D3d11Target {
+    swap_chain: IDXGISwapChain1,
+    rtv: ID3D11RenderTargetView,
+    screenshot_srv: ID3D11ShaderResourceView,
+    width: u32,
+    height: u32,
+}
+
+struct EguiTexture {
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    sampler_key: SamplerKey,
+}
+
+pub(super) struct D3d11Renderer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    bg_vs: ID3D11VertexShader,
+    bg_ps: ID3D11PixelShader,
+    egui_vs: ID3D11VertexShader,
+    egui_ps: ID3D11PixelShader,
+    egui_layout: ID3D11InputLayout,
+    blend_state: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
+    bg_cb: ID3D11Buffer,
+    egui_cb: ID3D11Buffer,
+    nearest_sampler: ID3D11SamplerState,
+    samplers: HashMap<SamplerKey, ID3D11SamplerState>,
+    textures: HashMap<TextureId, EguiTexture>,
+}
+
+impl D3d11Renderer {
+    pub(super) fn new() -> Result<Self> {
+        let mut device = None;
+        let mut context = None;
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .context("failed to create D3D11 device")?;
+        let device = device.context("D3D11 device missing")?;
+        let context = context.context("D3D11 context missing")?;
+
+        let dxgi_device: IDXGIDevice = device.cast().context("failed to query IDXGIDevice")?;
+        let adapter = unsafe { dxgi_device.GetAdapter() }.context("failed to get DXGI adapter")?;
+        let factory: IDXGIFactory2 =
+            unsafe { adapter.GetParent() }.context("failed to get IDXGIFactory2")?;
+
+        let bg_vs_blob = compile_shader("bg_vs\0", "vs_5_0\0")?;
+        let bg_ps_blob = compile_shader("bg_fs\0", "ps_5_0\0")?;
+        let egui_vs_blob = compile_shader("egui_vs\0", "vs_5_0\0")?;
+        let egui_ps_blob = compile_shader("egui_fs\0", "ps_5_0\0")?;
+
+        let bg_vs = create_vs(&device, &bg_vs_blob)?;
+        let bg_ps = create_ps(&device, &bg_ps_blob)?;
+        let egui_vs = create_vs(&device, &egui_vs_blob)?;
+        let egui_ps = create_ps(&device, &egui_ps_blob)?;
+
+        let input_desc = [
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("POSITION"),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("TEXCOORD"),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 8,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("COLOR"),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                InputSlot: 0,
+                AlignedByteOffset: 16,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+        ];
+        let mut egui_layout = None;
+        unsafe {
+            device.CreateInputLayout(
+                &input_desc,
+                blob_slice(&egui_vs_blob),
+                Some(&mut egui_layout),
+            )
+        }
+        .context("failed to create D3D11 input layout")?;
+        let egui_layout = egui_layout.context("D3D11 input layout missing")?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_INV_DEST_ALPHA,
+            DestBlendAlpha: D3D11_BLEND_ONE,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_state = None;
+        unsafe { device.CreateBlendState(&blend_desc, Some(&mut blend_state)) }
+            .context("failed to create D3D11 blend state")?;
+        let blend_state = blend_state.context("D3D11 blend state missing")?;
+
+        let raster_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            ScissorEnable: true.into(),
+            ..Default::default()
+        };
+        let mut rasterizer = None;
+        unsafe { device.CreateRasterizerState(&raster_desc, Some(&mut rasterizer)) }
+            .context("failed to create D3D11 rasterizer state")?;
+        let rasterizer = rasterizer.context("D3D11 rasterizer state missing")?;
+
+        let bg_cb = create_constant_buffer(&device, size_of::<BgUniforms>() as u32)?;
+        let egui_cb = create_constant_buffer(&device, size_of::<EguiUniforms>() as u32)?;
+        let nearest_sampler = create_sampler(&device, SamplerKey::NEAREST_CLAMP)?;
+
+        Ok(Self {
+            device,
+            context,
+            factory,
+            bg_vs,
+            bg_ps,
+            egui_vs,
+            egui_ps,
+            egui_layout,
+            blend_state,
+            rasterizer,
+            bg_cb,
+            egui_cb,
+            nearest_sampler,
+            samplers: HashMap::new(),
+            textures: HashMap::new(),
+        })
+    }
+
+    pub(super) fn create_target(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<D3d11Target> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        let swap_chain = unsafe {
+            self.factory
+                .CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)
+        }
+        .context("failed to create DXGI swap chain")?;
+
+        let back_buffer: ID3D11Texture2D =
+            unsafe { swap_chain.GetBuffer(0) }.context("failed to get swap chain back buffer")?;
+        let mut rtv = None;
+        unsafe {
+            self.device
+                .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))
+        }
+        .context("failed to create render target view")?;
+        let rtv = rtv.context("render target view missing")?;
+
+        let (_, screenshot_srv) = create_rgba_texture(&self.device, width, height, rgba)?;
+
+        Ok(D3d11Target {
+            swap_chain,
+            rtv,
+            screenshot_srv,
+            width,
+            height,
+        })
+    }
+
+    pub(super) fn render(
+        &mut self,
+        target: &D3d11Target,
+        geometry: MonitorGeometry,
+        mut frame: OverlayFrame,
+    ) -> Result<()> {
+        if let Err(err) = self.apply_textures_delta(&mut frame.textures_delta) {
+            frame.textures_delta.clear();
+            return Err(err);
+        }
+
+        let result = (|| -> Result<()> {
+            let (logical_w, logical_h) = geometry.logical_size();
+            let bg_uniforms = BgUniforms::new(
+                [logical_w, logical_h],
+                frame.dim_opacity,
+                frame.selection_rect,
+            );
+            update_dynamic_buffer(&self.context, &self.bg_cb, &bg_uniforms)?;
+
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: target.width as f32,
+                Height: target.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let full_scissor = RECT {
+                left: 0,
+                top: 0,
+                right: target.width as i32,
+                bottom: target.height as i32,
+            };
+
+            unsafe {
+                self.context
+                    .OMSetRenderTargets(Some(&[Some(target.rtv.clone())]), None);
+                self.context.RSSetViewports(Some(&[viewport]));
+                self.context.RSSetState(&self.rasterizer);
+                self.context.RSSetScissorRects(Some(&[full_scissor]));
+                self.context.OMSetBlendState(None, None, u32::MAX);
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.IASetInputLayout(None);
+                self.context.VSSetShader(&self.bg_vs, None);
+                self.context.PSSetShader(&self.bg_ps, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.bg_cb.clone())]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(target.screenshot_srv.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.nearest_sampler.clone())]));
+                self.context.Draw(3, 0);
+            }
+
+            self.draw_egui(
+                target.width,
+                target.height,
+                [logical_w, logical_h],
+                frame.pixels_per_point,
+                &frame.primitives,
+            )?;
+
+            unsafe {
+                let _ = target.swap_chain.Present(1, DXGI_PRESENT(0));
+            }
+            Ok(())
+        })();
+
+        for id in frame.textures_delta.free.drain() {
+            self.textures.remove(&id);
+        }
+        result
+    }
+
+    fn draw_egui(
+        &self,
+        fb_width: u32,
+        fb_height: u32,
+        screen_size: [f32; 2],
+        pixels_per_point: f32,
+        primitives: &[egui::ClippedPrimitive],
+    ) -> Result<()> {
+        let batch = EguiBatch::build(primitives, pixels_per_point, fb_width, fb_height);
+        if batch.draws.is_empty() {
+            return Ok(());
+        }
+
+        let vb = create_immutable_buffer(
+            &self.device,
+            D3D11_BIND_VERTEX_BUFFER.0 as u32,
+            &batch.vertices,
+        )?;
+        let ib = create_immutable_buffer(
+            &self.device,
+            D3D11_BIND_INDEX_BUFFER.0 as u32,
+            &batch.indices,
+        )?;
+
+        let uniforms = EguiUniforms {
+            screen_size,
+            _pad: [0.0; 2],
+        };
+        update_dynamic_buffer(&self.context, &self.egui_cb, &uniforms)?;
+
+        let stride = size_of::<GpuVertex>() as u32;
+        let offset = 0u32;
+        unsafe {
+            self.context
+                .OMSetBlendState(&self.blend_state, None, u32::MAX);
+            self.context.IASetInputLayout(&self.egui_layout);
+            self.context
+                .IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
+            self.context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
+            self.context.VSSetShader(&self.egui_vs, None);
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(self.egui_cb.clone())]));
+            self.context.PSSetShader(&self.egui_ps, None);
+        }
+
+        for cmd in batch.draws {
+            let Some(entry) = self.textures.get(&cmd.texture_id) else {
+                continue;
+            };
+            let Some(sampler) = self.samplers.get(&entry.sampler_key) else {
+                continue;
+            };
+            let [min_x, min_y, max_x, max_y] = cmd.scissor;
+            let scissor = RECT {
+                left: min_x as i32,
+                top: min_y as i32,
+                right: max_x as i32,
+                bottom: max_y as i32,
+            };
+            unsafe {
+                self.context.RSSetScissorRects(Some(&[scissor]));
+                self.context
+                    .PSSetShaderResources(0, Some(&[Some(entry.srv.clone())]));
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                self.context.DrawIndexed(
+                    cmd.index_count as u32,
+                    cmd.index_offset as u32,
+                    cmd.vertex_offset as i32,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_textures_delta(&mut self, delta: &mut TexturesDelta) -> Result<()> {
+        for (id, deltas) in delta.set.drain() {
+            for image_delta in deltas {
+                let ImageData::Color(image) = image_delta.image;
+                let [width, height] = image.resolution();
+                let bytes = color32_as_bytes(image.pixels());
+                let sampler_key = SamplerKey::from(image_delta.options);
+                if !self.samplers.contains_key(&sampler_key) {
+                    let sampler = create_sampler(&self.device, sampler_key)?;
+                    self.samplers.insert(sampler_key, sampler);
+                }
+
+                if let Some([x, y]) = image_delta.pos
+                    && let Some(existing) = self.textures.get_mut(&id)
+                {
+                    let region = D3D11_BOX {
+                        left: x as u32,
+                        top: y as u32,
+                        front: 0,
+                        right: (x + width) as u32,
+                        bottom: (y + height) as u32,
+                        back: 1,
+                    };
+                    unsafe {
+                        self.context.UpdateSubresource(
+                            &existing.texture,
+                            0,
+                            Some(&region),
+                            bytes.as_ptr().cast(),
+                            (width * 4) as u32,
+                            0,
+                        );
+                    }
+                    existing.sampler_key = sampler_key;
+                } else {
+                    let (texture, srv) =
+                        create_rgba_texture(&self.device, width as u32, height as u32, bytes)?;
+                    self.textures.insert(
+                        id,
+                        EguiTexture {
+                            texture,
+                            srv,
+                            sampler_key,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compile_shader(entry: &str, target: &str) -> Result<ID3DBlob> {
+    let mut code = None;
+    let mut err = None;
+    let res = unsafe {
+        D3DCompile(
+            SHADER_SOURCE.as_ptr().cast(),
+            SHADER_SOURCE.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr()),
+            PCSTR(target.as_ptr()),
+            0,
+            0,
+            &mut code,
+            Some(&mut err),
+        )
+    };
+    if let Err(hr) = res {
+        let detail = err
+            .map(|b| String::from_utf8_lossy(blob_slice(&b)).into_owned())
+            .unwrap_or_default();
+        bail!("HLSL compile failed for {entry}: {hr} {detail}");
+    }
+    code.context("D3DCompile succeeded without bytecode")
+}
+
+fn blob_slice(blob: &ID3DBlob) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+}
+
+fn create_vs(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11VertexShader> {
+    let mut shader = None;
+    unsafe { device.CreateVertexShader(blob_slice(blob), None, Some(&mut shader)) }
+        .context("failed to create D3D11 vertex shader")?;
+    shader.context("D3D11 vertex shader missing")
+}
+
+fn create_ps(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11PixelShader> {
+    let mut shader = None;
+    unsafe { device.CreatePixelShader(blob_slice(blob), None, Some(&mut shader)) }
+        .context("failed to create D3D11 pixel shader")?;
+    shader.context("D3D11 pixel shader missing")
+}
+
+fn create_constant_buffer(device: &ID3D11Device, byte_width: u32) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: byte_width,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: 0x10000, // D3D11_CPU_ACCESS_WRITE
+        ..Default::default()
+    };
+    let mut buf = None;
+    unsafe { device.CreateBuffer(&desc, None, Some(&mut buf)) }
+        .context("failed to create D3D11 constant buffer")?;
+    buf.context("D3D11 constant buffer missing")
+}
+
+fn create_immutable_buffer<T>(
+    device: &ID3D11Device,
+    bind_flags: u32,
+    data: &[T],
+) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: size_of_val(data) as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind_flags,
+        ..Default::default()
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: data.as_ptr().cast(),
+        ..Default::default()
+    };
+    let mut buf = None;
+    unsafe { device.CreateBuffer(&desc, Some(&init), Some(&mut buf)) }
+        .context("failed to create D3D11 geometry buffer")?;
+    buf.context("D3D11 geometry buffer missing")
+}
+
+fn update_dynamic_buffer<T>(
+    context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    value: &T,
+) -> Result<()> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context
+            .Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .context("failed to map D3D11 buffer")?;
+        std::ptr::copy_nonoverlapping(
+            (value as *const T).cast::<u8>(),
+            mapped.pData.cast::<u8>(),
+            size_of::<T>(),
+        );
+        context.Unmap(buffer, 0);
+    }
+    Ok(())
+}
+
+fn create_rgba_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: rgba.as_ptr().cast::<c_void>(),
+        SysMemPitch: width * 4,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut texture)) }
+        .context("failed to create D3D11 texture")?;
+    let texture = texture.context("D3D11 texture missing")?;
+
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv)) }
+        .context("failed to create D3D11 shader resource view")?;
+    let srv = srv.context("D3D11 shader resource view missing")?;
+    Ok((texture, srv))
+}
+
+fn create_sampler(device: &ID3D11Device, key: SamplerKey) -> Result<ID3D11SamplerState> {
+    let filter = match (key.min_filter, key.mag_filter) {
+        (TextureFilter::Nearest, TextureFilter::Nearest) => D3D11_FILTER_MIN_MAG_MIP_POINT,
+        _ => D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    };
+    let address = match key.wrap_mode {
+        TextureWrapMode::ClampToEdge => D3D11_TEXTURE_ADDRESS_CLAMP,
+        TextureWrapMode::Repeat => D3D11_TEXTURE_ADDRESS_WRAP,
+        TextureWrapMode::MirroredRepeat => D3D11_TEXTURE_ADDRESS_MIRROR,
+    };
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: address,
+        AddressV: address,
+        AddressW: address,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    unsafe { device.CreateSamplerState(&desc, Some(&mut sampler)) }
+        .context("failed to create D3D11 sampler state")?;
+    sampler.context("D3D11 sampler state missing")
+}

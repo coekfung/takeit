@@ -1,16 +1,10 @@
 use egui::{CursorIcon, Pos2, Rect, Vec2, pos2};
 
+use crate::capture::PixelRect;
+
 const CORNER_HIT_RADIUS: f32 = 7.0;
 const EDGE_HIT_MARGIN: f32 = 5.0;
 const MIN_SELECTION_PT: f32 = 2.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PixelRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handle {
