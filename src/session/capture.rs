@@ -1,6 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::Receiver};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use tracing::{error, trace};
 
 use crate::capture::CapturedMonitor;
@@ -23,10 +23,20 @@ pub struct CaptureSession<B: OverlayBackend> {
 
 impl<B: OverlayBackend> CaptureSession<B> {
     pub fn open(
-        monitors: Vec<CapturedMonitor>,
+        captured: Receiver<Result<CapturedMonitor>>,
         on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
     ) -> Result<Self> {
-        let mut backend = B::open(&monitors, on_event)?;
+        let mut backend = B::new(on_event)?;
+        let mut monitors = Vec::new();
+        for item in captured {
+            let monitor = item.context("failed to capture screen")?;
+            backend.add_surface(&monitor)?;
+            monitors.push(monitor);
+        }
+        if monitors.is_empty() {
+            bail!("no monitors to display overlay");
+        }
+
         let count = monitors.len();
         let mut ui = OverlayUi::new(monitors.iter().map(|m| m.geometry));
 

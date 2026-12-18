@@ -3,7 +3,7 @@ mod window;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use egui::CursorIcon;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -26,6 +26,7 @@ struct MacSurface {
 pub struct MacOverlay {
     mtm: MainThreadMarker,
     renderer: MetalRenderer,
+    on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
     surfaces: Vec<MacSurface>,
 }
 
@@ -39,41 +40,39 @@ impl Drop for MacOverlay {
 }
 
 impl OverlayBackend for MacOverlay {
-    fn open(
-        monitors: &[CapturedMonitor],
-        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
-    ) -> Result<Self> {
-        if monitors.is_empty() {
-            bail!("no monitors to display overlay");
-        }
+    fn new(on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
         let renderer = MetalRenderer::new()?;
-
-        let mut surfaces = Vec::with_capacity(monitors.len());
-        for (idx, monitor) in monitors.iter().enumerate() {
-            let geom = monitor.geometry;
-            let screenshot =
-                renderer.upload_screenshot(geom.pixel_width, geom.pixel_height, &monitor.rgba)?;
-            let window = MacWindow::new(
-                mtm,
-                SurfaceId(idx),
-                geom,
-                renderer.device(),
-                Arc::clone(&on_event),
-            )?;
-            surfaces.push(MacSurface {
-                geometry: geom,
-                window,
-                screenshot,
-            });
-        }
-
-        trace!("macOS Metal overlay initialized");
+        trace!("Metal renderer initialized");
         Ok(Self {
             mtm,
             renderer,
-            surfaces,
+            on_event,
+            surfaces: Vec::new(),
         })
+    }
+
+    fn add_surface(&mut self, monitor: &CapturedMonitor) -> Result<()> {
+        let id = SurfaceId(self.surfaces.len());
+        let geom = monitor.geometry;
+        let screenshot =
+            self.renderer
+                .upload_screenshot(geom.pixel_width, geom.pixel_height, &monitor.rgba)?;
+        trace!(id = geom.id, "screenshot uploaded");
+        let window = MacWindow::new(
+            self.mtm,
+            id,
+            geom,
+            self.renderer.device(),
+            Arc::clone(&self.on_event),
+        )?;
+        self.surfaces.push(MacSurface {
+            geometry: geom,
+            window,
+            screenshot,
+        });
+        trace!(id = geom.id, "macOS overlay surface added");
+        Ok(())
     }
 
     fn present(&self) {

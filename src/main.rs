@@ -16,7 +16,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 use std::env;
 use std::fs;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
@@ -72,10 +73,11 @@ impl App {
             return Ok(());
         }
 
-        let monitors = capture::capture_all().context("failed to capture screen")?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || capture::capture_all(tx));
         let event_proxy = proxy.clone();
         let session = CaptureSession::<NativeOverlay>::open(
-            monitors,
+            rx,
             Arc::new(move |id, event| event_proxy.send(AppEvent::Overlay(id, event))),
         )
         .context("failed to open overlay")?;

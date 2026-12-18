@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, bail};
+use std::sync::mpsc::Sender;
+
+use anyhow::{Context, Result, anyhow};
 use tracing::trace;
 use xcap::Monitor;
 
@@ -40,60 +42,81 @@ pub struct CapturedMonitor {
     pub rgba: Vec<u8>,
 }
 
-pub fn capture_all() -> Result<Vec<CapturedMonitor>> {
+pub fn capture_all(tx: Sender<Result<CapturedMonitor>>) {
     trace!("capturing monitors");
-    let monitors = Monitor::all().context("failed to enumerate monitors")?;
-    if monitors.is_empty() {
-        bail!("no active monitors found");
+    let monitors = match Monitor::all().context("failed to enumerate monitors") {
+        Ok(monitors) if !monitors.is_empty() => monitors,
+        Ok(_) => {
+            let _ = tx.send(Err(anyhow!("no active monitors found")));
+            return;
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            return;
+        }
+    };
+
+    let mut count = 0usize;
+    for monitor in monitors {
+        match capture_monitor(monitor) {
+            Ok(captured) => {
+                count += 1;
+                if tx.send(Ok(captured)).is_err() {
+                    return;
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                return;
+            }
+        }
     }
 
-    let mut captured = Vec::with_capacity(monitors.len());
-    for monitor in monitors {
-        let id = monitor.id().context("failed to read monitor id")?;
-        let x = monitor.x().context("failed to read monitor x")?;
-        let y = monitor.y().context("failed to read monitor y")?;
-        let width = monitor.width().context("failed to read monitor width")?;
-        let height = monitor.height().context("failed to read monitor height")?;
-        let image = monitor
-            .capture_image()
-            .with_context(|| format!("failed to capture monitor {id}"))?;
-        let (pixel_width, pixel_height) = image.dimensions();
-        // Derive the scale so `logical_size` matches the native window size: display bounds in
-        // points on macOS, physical pixels scaled by DPI on Windows.
-        #[cfg(target_os = "macos")]
-        let scale_factor = pixel_width as f32 / width as f32;
-        #[cfg(target_os = "windows")]
-        let scale_factor = monitor
-            .scale_factor()
-            .ok()
-            .filter(|s| *s > 0.0)
-            .unwrap_or(1.0);
-        trace!(
+    trace!(count, "captured monitors");
+}
+
+fn capture_monitor(monitor: Monitor) -> Result<CapturedMonitor> {
+    let id = monitor.id().context("failed to read monitor id")?;
+    let x = monitor.x().context("failed to read monitor x")?;
+    let y = monitor.y().context("failed to read monitor y")?;
+    let width = monitor.width().context("failed to read monitor width")?;
+    let height = monitor.height().context("failed to read monitor height")?;
+    let image = monitor
+        .capture_image()
+        .with_context(|| format!("failed to capture monitor {id}"))?;
+    let (pixel_width, pixel_height) = image.dimensions();
+    // Derive the scale so `logical_size` matches the native window size: display bounds in
+    // points on macOS, physical pixels scaled by DPI on Windows.
+    #[cfg(target_os = "macos")]
+    let scale_factor = pixel_width as f32 / width as f32;
+    #[cfg(target_os = "windows")]
+    let scale_factor = monitor
+        .scale_factor()
+        .ok()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(1.0);
+    trace!(
+        id,
+        x,
+        y,
+        width,
+        height,
+        scale_factor,
+        pixel_width,
+        pixel_height,
+        bytes = image.len(),
+        "monitor"
+    );
+
+    Ok(CapturedMonitor {
+        geometry: MonitorGeometry {
             id,
             x,
             y,
-            width,
-            height,
-            scale_factor,
             pixel_width,
             pixel_height,
-            bytes = image.len(),
-            "monitor"
-        );
-
-        captured.push(CapturedMonitor {
-            geometry: MonitorGeometry {
-                id,
-                x,
-                y,
-                pixel_width,
-                pixel_height,
-                scale_factor,
-            },
-            rgba: image.into_raw(),
-        });
-    }
-
-    trace!(count = captured.len(), "captured monitors");
-    Ok(captured)
+            scale_factor,
+        },
+        rgba: image.into_raw(),
+    })
 }

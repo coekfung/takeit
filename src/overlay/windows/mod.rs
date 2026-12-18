@@ -3,7 +3,7 @@ mod window;
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use egui::CursorIcon;
 use tracing::trace;
 
@@ -20,6 +20,7 @@ struct WinSurface {
 
 pub struct WinOverlay {
     renderer: D3d11Renderer,
+    on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
     surfaces: Vec<WinSurface>,
 }
 
@@ -32,34 +33,33 @@ impl Drop for WinOverlay {
 }
 
 impl OverlayBackend for WinOverlay {
-    fn open(
-        monitors: &[CapturedMonitor],
-        on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>,
-    ) -> Result<Self> {
-        if monitors.is_empty() {
-            bail!("no monitors to display overlay");
-        }
+    fn new(on_event: Arc<dyn Fn(SurfaceId, OverlayEvent) + Send + Sync>) -> Result<Self> {
         let renderer = D3d11Renderer::new()?;
+        trace!("D3D11 renderer initialized");
+        Ok(Self {
+            renderer,
+            on_event,
+            surfaces: Vec::new(),
+        })
+    }
 
-        let mut surfaces = Vec::with_capacity(monitors.len());
-        for (idx, monitor) in monitors.iter().enumerate() {
-            let geom = monitor.geometry;
-            let window = WinWindow::new(SurfaceId(idx), geom, Arc::clone(&on_event))?;
-            let target = renderer.create_target(
-                window.hwnd(),
-                geom.pixel_width,
-                geom.pixel_height,
-                &monitor.rgba,
-            )?;
-            surfaces.push(WinSurface {
-                geometry: geom,
-                window,
-                target,
-            });
-        }
-
-        trace!("Windows D3D11 overlay initialized");
-        Ok(Self { renderer, surfaces })
+    fn add_surface(&mut self, monitor: &CapturedMonitor) -> Result<()> {
+        let id = SurfaceId(self.surfaces.len());
+        let geom = monitor.geometry;
+        let window = WinWindow::new(id, geom, Arc::clone(&self.on_event))?;
+        let target = self.renderer.create_target(
+            window.hwnd(),
+            geom.pixel_width,
+            geom.pixel_height,
+            &monitor.rgba,
+        )?;
+        self.surfaces.push(WinSurface {
+            geometry: geom,
+            window,
+            target,
+        });
+        trace!(id = geom.id, "Windows overlay surface added");
+        Ok(())
     }
 
     fn present(&self) {
