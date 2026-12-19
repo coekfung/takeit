@@ -35,20 +35,126 @@ use windows::core::PCWSTR;
 use super::app::to_wide;
 use crate::export::CroppedImage;
 use crate::geometry::{MonitorGeometry, PixelRect};
-use crate::pin::{
-    FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, PinRect, RESIZE_MARGIN,
-    ResizeEdge, hit_test_edge, reset_size_centered, resize_proportional,
-};
+use crate::pin::{FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, min_size_for};
 
 type EventCallback = Arc<dyn Fn(PinEvent) + Send + Sync>;
 
+const RESIZE_MARGIN: f64 = 8.0;
 const UNFOCUSED_BORDER_RGB: (u8, u8, u8) = (80, 80, 86);
 
-struct WindowState {
-    on_event: EventCallback,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Top-left origin rectangle (`left < right`, `top < bottom`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PinRect {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl PinRect {
+    fn width(self) -> f64 {
+        self.right - self.left
+    }
+
+    fn height(self) -> f64 {
+        self.bottom - self.top
+    }
+
+    fn center_x(self) -> f64 {
+        (self.left + self.right) * 0.5
+    }
+
+    fn center_y(self) -> f64 {
+        (self.top + self.bottom) * 0.5
+    }
+}
+
+struct DibBuffer {
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
+}
+
+impl DibBuffer {
+    fn new(image: &CroppedImage) -> Result<Self> {
+        let width = i32::try_from(image.width).context("pin image width overflow")?;
+        let height = i32::try_from(image.height).context("pin image height overflow")?;
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .context("failed to create DIB section for pin")?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(bitmap.into());
+            }
+            bail!("CreateDIBSection returned a null pixel buffer");
+        }
+
+        let dst = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), image.rgba.len()) };
+        for (src_px, dst_px) in image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+
+        let mem_dc = unsafe { CreateCompatibleDC(None) };
+        if mem_dc.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(bitmap.into());
+            }
+            bail!("failed to create compatible DC for pin");
+        }
+        let old_obj = unsafe { SelectObject(mem_dc, bitmap.into()) };
+        Ok(Self {
+            mem_dc,
+            bitmap,
+            old_obj,
+        })
+    }
+}
+
+impl Drop for DibBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = DeleteObject(self.bitmap.into());
+        }
+    }
+}
+
+struct WindowState {
+    on_event: EventCallback,
+    dib: DibBuffer,
     img_w: i32,
     img_h: i32,
     base_dpi: u32,
@@ -79,7 +185,7 @@ impl PinWindow {
         region: PixelRect,
         on_event: EventCallback,
     ) -> Result<Self> {
-        let (mem_dc, bitmap, old_obj) = create_dib(image)?;
+        let dib = DibBuffer::new(image)?;
 
         let class_name = to_wide(OsStr::new("TakeItPinWindow"));
         let title = to_wide(OsStr::new("TakeIt Pin"));
@@ -103,7 +209,7 @@ impl PinWindow {
         let width = region.width as i32;
         let height = region.height as i32;
 
-        let hwnd = match unsafe {
+        let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
@@ -118,17 +224,8 @@ impl PinWindow {
                 Some(hinstance.into()),
                 None,
             )
-        } {
-            Ok(hwnd) => hwnd,
-            Err(err) => {
-                unsafe {
-                    let _ = SelectObject(mem_dc, old_obj);
-                    let _ = DeleteDC(mem_dc);
-                    let _ = DeleteObject(bitmap.into());
-                }
-                return Err(err).context("failed to create Win32 pin window");
-            }
-        };
+        }
+        .context("failed to create Win32 pin window")?;
 
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let base_dpi = if dpi > 0 {
@@ -139,9 +236,7 @@ impl PinWindow {
 
         let state = Box::into_raw(Box::new(WindowState {
             on_event,
-            mem_dc,
-            bitmap,
-            old_obj,
+            dib,
             img_w: image.width as i32,
             img_h: image.height as i32,
             base_dpi,
@@ -170,61 +265,9 @@ impl Drop for PinWindow {
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
-            let state = Box::from_raw(self.state);
-            let _ = SelectObject(state.mem_dc, state.old_obj);
-            let _ = DeleteDC(state.mem_dc);
-            let _ = DeleteObject(state.bitmap.into());
+            drop(Box::from_raw(self.state));
         }
     }
-}
-
-fn create_dib(image: &CroppedImage) -> Result<(HDC, HBITMAP, HGDIOBJ)> {
-    let width = i32::try_from(image.width).context("pin image width overflow")?;
-    let height = i32::try_from(image.height).context("pin image height overflow")?;
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-
-    let mut bits = std::ptr::null_mut();
-    let bitmap = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-        .context("failed to create DIB section for pin")?;
-    if bits.is_null() {
-        unsafe {
-            let _ = DeleteObject(bitmap.into());
-        }
-        bail!("CreateDIBSection returned a null pixel buffer");
-    }
-
-    let dst = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), image.rgba.len()) };
-    for (src_px, dst_px) in image
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0)
-    {
-        dst_px[0] = src_px[2];
-        dst_px[1] = src_px[1];
-        dst_px[2] = src_px[0];
-        dst_px[3] = 255;
-    }
-
-    let mem_dc = unsafe { CreateCompatibleDC(None) };
-    if mem_dc.is_invalid() {
-        unsafe {
-            let _ = DeleteObject(bitmap.into());
-        }
-        bail!("failed to create compatible DC for pin");
-    }
-    let old_obj = unsafe { SelectObject(mem_dc, bitmap.into()) };
-    Ok((mem_dc, bitmap, old_obj))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -384,7 +427,17 @@ fn paint_pin(hwnd: HWND, hdc: HDC, state: &WindowState) {
 
     unsafe {
         if dst_w == state.img_w && dst_h == state.img_h {
-            let _ = BitBlt(hdc, 0, 0, dst_w, dst_h, Some(state.mem_dc), 0, 0, SRCCOPY);
+            let _ = BitBlt(
+                hdc,
+                0,
+                0,
+                dst_w,
+                dst_h,
+                Some(state.dib.mem_dc),
+                0,
+                0,
+                SRCCOPY,
+            );
         } else {
             let _ = SetStretchBltMode(hdc, HALFTONE);
             let _ = SetBrushOrgEx(hdc, 0, 0, None);
@@ -394,7 +447,7 @@ fn paint_pin(hwnd: HWND, hdc: HDC, state: &WindowState) {
                 0,
                 dst_w,
                 dst_h,
-                Some(state.mem_dc),
+                Some(state.dib.mem_dc),
                 0,
                 0,
                 state.img_w,
@@ -533,6 +586,29 @@ fn reset_size(hwnd: HWND, state: &WindowState) {
     }
 }
 
+fn hit_test_edge(x: f64, y: f64, width: f64, height: f64, margin: f64) -> Option<ResizeEdge> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let m = margin.min(width / 4.0).min(height / 4.0);
+    let left = x <= m;
+    let right = x >= width - m;
+    let top = y <= m;
+    let bottom = y >= height - m;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, true, _, _) => Some(ResizeEdge::Right),
+        (_, _, true, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
 fn candidate_size_from_rect(start: PinRect, edge: ResizeEdge, proposed: PinRect) -> (f64, f64) {
     match edge {
         ResizeEdge::Left => (start.right - proposed.left, start.height()),
@@ -543,6 +619,110 @@ fn candidate_size_from_rect(start: PinRect, edge: ResizeEdge, proposed: PinRect)
         ResizeEdge::TopRight => (proposed.right - start.left, start.bottom - proposed.top),
         ResizeEdge::BottomLeft => (start.right - proposed.left, proposed.bottom - start.top),
         ResizeEdge::BottomRight => (proposed.right - start.left, proposed.bottom - start.top),
+    }
+}
+
+fn resize_proportional(
+    start: PinRect,
+    edge: ResizeEdge,
+    cand_w: f64,
+    cand_h: f64,
+    base_w: f64,
+    base_h: f64,
+) -> PinRect {
+    let aspect = base_w / base_h;
+    let (min_w, min_h) = min_size_for(base_w, base_h);
+
+    let (w, h) = match edge {
+        ResizeEdge::Left | ResizeEdge::Right => {
+            let w = cand_w.max(min_w);
+            (w, w / aspect)
+        }
+        ResizeEdge::Top | ResizeEdge::Bottom => {
+            let h = cand_h.max(min_h);
+            (h * aspect, h)
+        }
+        ResizeEdge::TopLeft
+        | ResizeEdge::TopRight
+        | ResizeEdge::BottomLeft
+        | ResizeEdge::BottomRight => {
+            let h = ((cand_w * aspect + cand_h) / (aspect * aspect + 1.0)).max(min_h);
+            (h * aspect, h)
+        }
+    };
+
+    match edge {
+        ResizeEdge::Left => {
+            let top = start.center_y() - h * 0.5;
+            PinRect {
+                left: start.right - w,
+                top,
+                right: start.right,
+                bottom: top + h,
+            }
+        }
+        ResizeEdge::Right => {
+            let top = start.center_y() - h * 0.5;
+            PinRect {
+                left: start.left,
+                top,
+                right: start.left + w,
+                bottom: top + h,
+            }
+        }
+        ResizeEdge::Top => {
+            let left = start.center_x() - w * 0.5;
+            PinRect {
+                left,
+                top: start.bottom - h,
+                right: left + w,
+                bottom: start.bottom,
+            }
+        }
+        ResizeEdge::Bottom => {
+            let left = start.center_x() - w * 0.5;
+            PinRect {
+                left,
+                top: start.top,
+                right: left + w,
+                bottom: start.top + h,
+            }
+        }
+        ResizeEdge::TopLeft => PinRect {
+            left: start.right - w,
+            top: start.bottom - h,
+            right: start.right,
+            bottom: start.bottom,
+        },
+        ResizeEdge::TopRight => PinRect {
+            left: start.left,
+            top: start.bottom - h,
+            right: start.left + w,
+            bottom: start.bottom,
+        },
+        ResizeEdge::BottomLeft => PinRect {
+            left: start.right - w,
+            top: start.top,
+            right: start.right,
+            bottom: start.top + h,
+        },
+        ResizeEdge::BottomRight => PinRect {
+            left: start.left,
+            top: start.top,
+            right: start.left + w,
+            bottom: start.top + h,
+        },
+    }
+}
+
+fn reset_size_centered(current: PinRect, target_w: f64, target_h: f64) -> PinRect {
+    let left = current.center_x() - target_w * 0.5;
+    let top = current.center_y() - target_h * 0.5;
+    PinRect {
+        left,
+        top,
+        right: left + target_w,
+        bottom: top + target_h,
     }
 }
 
@@ -580,4 +760,73 @@ fn pin_rect_to_rect(r: PinRect) -> RECT {
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_detects_edges_corners_and_body() {
+        assert_eq!(
+            hit_test_edge(2.0, 2.0, 200.0, 100.0, 8.0),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            hit_test_edge(196.0, 96.0, 200.0, 100.0, 8.0),
+            Some(ResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            hit_test_edge(100.0, 4.0, 200.0, 100.0, 8.0),
+            Some(ResizeEdge::Top)
+        );
+        assert_eq!(
+            hit_test_edge(4.0, 50.0, 200.0, 100.0, 8.0),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(hit_test_edge(100.0, 50.0, 200.0, 100.0, 8.0), None);
+        // Tiny window shrinks the hit margin so the center stays draggable.
+        assert_eq!(hit_test_edge(10.0, 10.0, 20.0, 20.0, 8.0), None);
+    }
+
+    #[test]
+    fn proportional_resize_preserves_aspect_and_anchor() {
+        let start = PinRect {
+            left: 100.0,
+            top: 50.0,
+            right: 300.0,
+            bottom: 150.0,
+        };
+        let next = resize_proportional(start, ResizeEdge::BottomRight, 400.0, 200.0, 200.0, 100.0);
+        assert_eq!(next.left, 100.0);
+        assert_eq!(next.top, 50.0);
+        assert!((next.width() - 400.0).abs() < 1e-6);
+        assert!((next.height() - 200.0).abs() < 1e-6);
+
+        let top_left = resize_proportional(start, ResizeEdge::TopLeft, 100.0, 50.0, 200.0, 100.0);
+        assert_eq!(top_left.right, 300.0);
+        assert_eq!(top_left.bottom, 150.0);
+        assert!((top_left.width() / top_left.height() - 2.0).abs() < 1e-6);
+
+        let right = resize_proportional(start, ResizeEdge::Right, 100.0, 100.0, 200.0, 100.0);
+        assert_eq!(right.left, 100.0);
+        assert!((right.center_y() - start.center_y()).abs() < 1e-6);
+        assert!((right.width() - 100.0).abs() < 1e-6);
+        assert!((right.height() - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reset_size_preserves_center() {
+        let current = PinRect {
+            left: 100.0,
+            top: 100.0,
+            right: 500.0,
+            bottom: 300.0,
+        };
+        let reset = reset_size_centered(current, 200.0, 100.0);
+        assert!((reset.center_x() - current.center_x()).abs() < 1e-6);
+        assert!((reset.center_y() - current.center_y()).abs() < 1e-6);
+        assert!((reset.width() - 200.0).abs() < 1e-6);
+        assert!((reset.height() - 100.0).abs() < 1e-6);
+    }
 }

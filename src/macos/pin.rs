@@ -1,15 +1,13 @@
-use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSCursor, NSCursorFrameResizeDirections,
-    NSCursorFrameResizePosition, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSMenu,
-    NSMenuItem, NSResponder, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
+    NSMenu, NSMenuItem, NSResponder, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
@@ -17,28 +15,18 @@ use objc2_core_graphics::{
     CGImageAlphaInfo, CGImageByteOrderInfo,
 };
 use objc2_foundation::{MainThreadMarker, NSInteger, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CALayer;
 use rust_i18n::t;
 
 use crate::export::CroppedImage;
 use crate::geometry::{MonitorGeometry, PixelRect};
-use crate::pin::{
-    FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, PinRect, RESIZE_MARGIN,
-    ResizeEdge, hit_test_edge, reset_size_centered, resize_proportional,
-};
+use crate::pin::{FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, min_size_for};
 
 type EventCallback = Arc<dyn Fn(PinEvent) + Send + Sync>;
 
 const KEYCODE_ESCAPE: u16 = 53;
 
-#[derive(Clone, Copy)]
-struct ResizeDrag {
-    edge: ResizeEdge,
-    start_rect: PinRect,
-    start_mouse: (f64, f64),
-}
-
 struct PinWindowIvars {
-    on_event: EventCallback,
     view: Retained<PinView>,
 }
 
@@ -77,19 +65,16 @@ define_class!(
 
         #[unsafe(method(performClose:))]
         fn perform_close(&self, _sender: Option<&AnyObject>) {
-            (self.ivars().on_event)(PinEvent::Close);
+            self.ivars().view.emit(PinEvent::Close);
         }
     }
 );
 
 struct PinViewIvars {
     on_event: EventCallback,
-    cg_image: CFRetained<CGImage>,
+    layer: Retained<CALayer>,
     border_color: CFRetained<CGColor>,
     base_size: (f64, f64),
-    focused: Cell<bool>,
-    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
-    resize_drag: Cell<Option<ResizeDrag>>,
 }
 
 define_class!(
@@ -99,31 +84,6 @@ define_class!(
     struct PinView;
 
     impl PinView {
-        #[unsafe(method(wantsUpdateLayer))]
-        fn wants_update_layer(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method(updateLayer))]
-        fn update_layer(&self) {
-            let Some(layer) = self.layer() else {
-                return;
-            };
-            let ivars = self.ivars();
-            let image_ptr = (&*ivars.cg_image as *const CGImage).cast::<AnyObject>();
-            unsafe {
-                layer.setContents(Some(&*image_ptr));
-            }
-            layer.setOpaque(true);
-            if ivars.focused.get() {
-                layer.setBorderWidth(FOCUS_BORDER_WIDTH);
-                layer.setBorderColor(Some(&ivars.border_color));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-        }
-
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
@@ -132,112 +92,6 @@ define_class!(
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
-        }
-
-        #[unsafe(method(updateTrackingAreas))]
-        fn update_tracking_areas(&self) {
-            unsafe {
-                let _: () = msg_send![super(self), updateTrackingAreas];
-            }
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
-            }
-            let options = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::MouseMoved
-                | NSTrackingAreaOptions::CursorUpdate
-                | NSTrackingAreaOptions::ActiveAlways
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    options,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
-        }
-
-        #[unsafe(method(cursorUpdate:))]
-        fn cursor_update(&self, _event: &NSEvent) {
-            let edge = self
-                .ivars()
-                .resize_drag
-                .get()
-                .map(|d| d.edge)
-                .or_else(|| self.edge_at_cursor());
-            cursor_for_edge(edge).set();
-        }
-
-        #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, _event: &NSEvent) {
-            if self.ivars().resize_drag.get().is_some() {
-                return;
-            }
-            cursor_for_edge(self.edge_at_cursor()).set();
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            if self.ivars().resize_drag.get().is_none() {
-                NSCursor::arrowCursor().set();
-            }
-        }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) {
-            if event.modifierFlags().contains(NSEventModifierFlags::Control) {
-                self.show_context_menu(event);
-                return;
-            }
-            let Some(window) = self.window() else {
-                return;
-            };
-            if let Some(edge) = self.edge_at_cursor() {
-                let mouse = NSEvent::mouseLocation();
-                self.ivars().resize_drag.set(Some(ResizeDrag {
-                    edge,
-                    start_rect: cocoa_to_pin_rect(window.frame()),
-                    start_mouse: (mouse.x, -mouse.y),
-                }));
-                cursor_for_edge(Some(edge)).set();
-            } else {
-                self.ivars().resize_drag.set(None);
-                window.performWindowDragWithEvent(event);
-            }
-        }
-
-        #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, _event: &NSEvent) {
-            let Some(drag) = self.ivars().resize_drag.get() else {
-                return;
-            };
-            let Some(window) = self.window() else {
-                return;
-            };
-            let mouse = NSEvent::mouseLocation();
-            let dx = mouse.x - drag.start_mouse.0;
-            let dy = -mouse.y - drag.start_mouse.1;
-            let (cand_w, cand_h) = candidate_size_from_delta(drag.start_rect, drag.edge, dx, dy);
-            let (base_w, base_h) = self.ivars().base_size;
-            let next =
-                resize_proportional(drag.start_rect, drag.edge, cand_w, cand_h, base_w, base_h);
-            window.setFrame_display(pin_rect_to_cocoa(next), true);
-            cursor_for_edge(Some(drag.edge)).set();
-        }
-
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            if self.ivars().resize_drag.take().is_some() {
-                cursor_for_edge(self.edge_at_cursor()).set();
-            }
-        }
-
-        #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, event: &NSEvent) {
-            self.show_context_menu(event);
         }
 
         #[unsafe(method(onMenuAction:))]
@@ -286,10 +140,17 @@ impl PinView {
     fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
-        cg_image: CFRetained<CGImage>,
+        cg_image: &CGImage,
         base_size: (f64, f64),
         on_event: EventCallback,
     ) -> Retained<Self> {
+        let layer = CALayer::new();
+        let image_ptr = (cg_image as *const CGImage).cast::<AnyObject>();
+        unsafe {
+            layer.setContents(Some(&*image_ptr));
+        }
+        layer.setOpaque(true);
+
         let (r, g, b) = FOCUS_BORDER_RGB;
         let border_color = CGColor::new_srgb(
             f64::from(r) / 255.0,
@@ -299,16 +160,16 @@ impl PinView {
         );
         let this = mtm.alloc::<Self>().set_ivars(PinViewIvars {
             on_event,
-            cg_image,
+            layer,
             border_color,
             base_size,
-            focused: Cell::new(false),
-            tracking_area: RefCell::new(None),
-            resize_drag: Cell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // Assign layer before enabling `wantsLayer` to create a layer-hosting NSView.
+        view.setLayer(Some(&view.ivars().layer));
         view.setWantsLayer(true);
-        view.setNeedsDisplay(true);
+        let menu = view.build_context_menu();
+        unsafe { view.setMenu(Some(&menu)) };
         view
     }
 
@@ -317,41 +178,34 @@ impl PinView {
     }
 
     fn set_focused(&self, focused: bool) {
-        if self.ivars().focused.replace(focused) != focused {
-            self.setNeedsDisplay(true);
+        let ivars = self.ivars();
+        if focused {
+            ivars.layer.setBorderWidth(FOCUS_BORDER_WIDTH);
+            ivars.layer.setBorderColor(Some(&ivars.border_color));
+        } else {
+            ivars.layer.setBorderWidth(0.0);
+            ivars.layer.setBorderColor(None);
         }
-    }
-
-    fn edge_at_cursor(&self) -> Option<ResizeEdge> {
-        let window = self.window()?;
-        let frame = window.frame();
-        let mouse = NSEvent::mouseLocation();
-        let x = mouse.x - frame.origin.x;
-        let top_y = (frame.origin.y + frame.size.height) - mouse.y;
-        if x < 0.0 || top_y < 0.0 || x > frame.size.width || top_y > frame.size.height {
-            return None;
-        }
-        hit_test_edge(x, top_y, frame.size.width, frame.size.height, RESIZE_MARGIN)
-    }
-
-    fn show_context_menu(&self, event: &NSEvent) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let menu = self.build_context_menu(mtm);
-        NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
     }
 
     fn reset_size(&self) {
         let Some(window) = self.window() else {
             return;
         };
+        let frame = window.frame();
         let (base_w, base_h) = self.ivars().base_size;
-        let next = reset_size_centered(cocoa_to_pin_rect(window.frame()), base_w, base_h);
-        window.setFrame_display(pin_rect_to_cocoa(next), true);
+        let next = NSRect::new(
+            NSPoint::new(
+                frame.origin.x + (frame.size.width - base_w) * 0.5,
+                frame.origin.y + (frame.size.height - base_h) * 0.5,
+            ),
+            NSSize::new(base_w, base_h),
+        );
+        window.setFrame_display(next, true);
     }
 
-    fn build_context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    fn build_context_menu(&self) -> Retained<NSMenu> {
+        let mtm = self.mtm();
         let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(""));
         let add_item = |title: &str, cmd: MenuCommand| {
             let item = unsafe {
@@ -376,7 +230,6 @@ impl PinView {
 }
 
 pub struct PinWindow {
-    mtm: MainThreadMarker,
     window: Retained<NativePinWindow>,
 }
 
@@ -391,19 +244,19 @@ impl PinWindow {
         let cg_image = build_cg_image(image)?;
         let frame = cocoa_frame_for_pin(mtm, monitor, region);
         let base_size = (frame.size.width.max(1.0), frame.size.height.max(1.0));
+        let (min_w, min_h) = min_size_for(base_size.0, base_size.1);
 
         let view_frame = NSRect::new(NSPoint::ZERO, frame.size);
-        let view = PinView::new(mtm, view_frame, cg_image, base_size, Arc::clone(&on_event));
+        let view = PinView::new(mtm, view_frame, &cg_image, base_size, on_event);
 
-        let alloc = mtm.alloc::<NativePinWindow>().set_ivars(PinWindowIvars {
-            on_event,
-            view: view.clone(),
-        });
+        let alloc = mtm
+            .alloc::<NativePinWindow>()
+            .set_ivars(PinWindowIvars { view: view.clone() });
         let window: Option<Retained<NativePinWindow>> = unsafe {
             msg_send![
                 super(alloc),
                 initWithContentRect: frame,
-                styleMask: NSWindowStyleMask::Borderless,
+                styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::Resizable,
                 backing: NSBackingStoreType::Buffered,
                 defer: false,
             ]
@@ -412,7 +265,7 @@ impl PinWindow {
         unsafe { window.setReleasedWhenClosed(false) };
         window.setOpaque(true);
         window.setHasShadow(true);
-        window.setMovableByWindowBackground(false);
+        window.setMovableByWindowBackground(true);
         window.setAnimationBehavior(NSWindowAnimationBehavior::None);
         window.setLevel(NSFloatingWindowLevel);
         window.setCanHide(false);
@@ -421,17 +274,16 @@ impl PinWindow {
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
+        window.setContentMinSize(NSSize::new(min_w, min_h));
+        window.setContentAspectRatio(NSSize::new(base_size.0, base_size.1));
         window.setContentView(Some(&view));
         window.setInitialFirstResponder(Some(&view));
         let _ = window.makeFirstResponder(Some(&view));
-        window.setFrame_display(frame, true);
-        view.updateTrackingAreas();
 
-        let app = NSApplication::sharedApplication(mtm);
-        app.unhideWithoutActivation();
+        NSApplication::sharedApplication(mtm).unhideWithoutActivation();
         window.orderFrontRegardless();
 
-        Ok(Self { mtm, window })
+        Ok(Self { window })
     }
 }
 
@@ -441,23 +293,8 @@ impl Drop for PinWindow {
         self.window.orderOut(None);
         self.window.close();
         if was_key {
-            NSApplication::sharedApplication(self.mtm).hide(None);
+            NSApplication::sharedApplication(self.window.mtm()).hide(None);
         }
-    }
-}
-
-fn candidate_size_from_delta(start: PinRect, edge: ResizeEdge, dx: f64, dy: f64) -> (f64, f64) {
-    let w = start.width();
-    let h = start.height();
-    match edge {
-        ResizeEdge::Left => (w - dx, h),
-        ResizeEdge::Right => (w + dx, h),
-        ResizeEdge::Top => (w, h - dy),
-        ResizeEdge::Bottom => (w, h + dy),
-        ResizeEdge::TopLeft => (w - dx, h - dy),
-        ResizeEdge::TopRight => (w + dx, h - dy),
-        ResizeEdge::BottomLeft => (w - dx, h + dy),
-        ResizeEdge::BottomRight => (w + dx, h + dy),
     }
 }
 
@@ -508,37 +345,4 @@ fn cocoa_frame_for_pin(
         .unwrap_or(0.0);
     let cocoa_y = primary_height - (global_y + height);
     NSRect::new(NSPoint::new(global_x, cocoa_y), NSSize::new(width, height))
-}
-
-fn cocoa_to_pin_rect(frame: NSRect) -> PinRect {
-    PinRect {
-        left: frame.origin.x,
-        top: -(frame.origin.y + frame.size.height),
-        right: frame.origin.x + frame.size.width,
-        bottom: -frame.origin.y,
-    }
-}
-
-fn pin_rect_to_cocoa(rect: PinRect) -> NSRect {
-    NSRect::new(
-        NSPoint::new(rect.left, -rect.bottom),
-        NSSize::new(rect.width(), rect.height()),
-    )
-}
-
-fn cursor_for_edge(edge: Option<ResizeEdge>) -> Retained<NSCursor> {
-    let Some(edge) = edge else {
-        return NSCursor::arrowCursor();
-    };
-    let pos = match edge {
-        ResizeEdge::Top => NSCursorFrameResizePosition::Top,
-        ResizeEdge::Bottom => NSCursorFrameResizePosition::Bottom,
-        ResizeEdge::Left => NSCursorFrameResizePosition::Left,
-        ResizeEdge::Right => NSCursorFrameResizePosition::Right,
-        ResizeEdge::TopLeft => NSCursorFrameResizePosition::TopLeft,
-        ResizeEdge::TopRight => NSCursorFrameResizePosition::TopRight,
-        ResizeEdge::BottomLeft => NSCursorFrameResizePosition::BottomLeft,
-        ResizeEdge::BottomRight => NSCursorFrameResizePosition::BottomRight,
-    };
-    NSCursor::frameResizeCursorFromPosition_inDirections(pos, NSCursorFrameResizeDirections::All)
 }
