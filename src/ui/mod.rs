@@ -8,9 +8,9 @@ use egui::{CursorIcon, Event, Key, PointerButton, Pos2, Rect, ViewportId, vec2};
 
 use crate::capture::{MonitorGeometry, PixelRect};
 use crate::overlay::OverlayFrame;
-use crate::ui::fade::Fade;
-use crate::ui::hud::ToolbarAction;
-use crate::ui::selection::SelectionState;
+use fade::Fade;
+use hud::ToolbarAction;
+use selection::SelectionState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompleteKind {

@@ -17,7 +17,7 @@ use objc2_core_graphics::CGEvent;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSString, NSURL};
 use rust_i18n::t;
 
-use crate::platform::{AppHandler, LoopControl};
+use super::{AppHandler, LoopControl};
 
 enum QueueItem<E> {
     Start,

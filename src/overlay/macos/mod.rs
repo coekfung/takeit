@@ -10,12 +10,12 @@ use objc2_foundation::MainThreadMarker;
 use objc2_metal::MTLTexture;
 use tracing::trace;
 
+use super::{OverlayBackend, OverlayFrame};
 use crate::AppEvent;
 use crate::capture::{CapturedMonitor, MonitorGeometry};
-use crate::overlay::macos::metal::MetalRenderer;
-use crate::overlay::macos::window::OverlayWindow;
-use crate::overlay::{OverlayBackend, OverlayFrame};
 use crate::platform::AppProxy;
+use metal::MetalRenderer;
+use window::OverlayWindow;
 
 struct MacSurface {
     geometry: MonitorGeometry,

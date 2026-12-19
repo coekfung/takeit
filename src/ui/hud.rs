@@ -3,7 +3,7 @@ use egui::{
     PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::ui::selection::{Handle, SelectionState};
+use super::selection::{Handle, SelectionState};
 
 const ACCENT: Color32 = Color32::from_rgb(3, 105, 161);
 const BORDER_WIDTH: f32 = 1.5;

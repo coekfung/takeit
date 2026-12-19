@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::platform::{AppHandler, LoopControl};
+use super::{AppHandler, LoopControl};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 

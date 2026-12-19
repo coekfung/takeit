@@ -10,12 +10,12 @@ use tracing::trace;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 
+use super::{OverlayBackend, OverlayFrame};
 use crate::AppEvent;
 use crate::capture::{CapturedMonitor, MonitorGeometry};
-use crate::overlay::windows::d3d11::{D3d11Renderer, D3d11Target};
-use crate::overlay::windows::window::WinWindow;
-use crate::overlay::{OverlayBackend, OverlayFrame};
 use crate::platform::AppProxy;
+use d3d11::{D3d11Renderer, D3d11Target};
+use window::WinWindow;
 
 struct VsyncState {
     armed: bool,
