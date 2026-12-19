@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::{fs, io};
 
 use anyhow::{Context, Result};
@@ -8,18 +9,16 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::config::LogLevel;
-use crate::platform;
 
-pub fn init(level: LogLevel) -> Result<WorkerGuard> {
-    let dir = platform::log_dir()?;
-    fs::create_dir_all(&dir)
+pub fn init(level: LogLevel, dir: &Path) -> Result<WorkerGuard> {
+    fs::create_dir_all(dir)
         .with_context(|| format!("failed to create log directory {}", dir.display()))?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("takeit")
         .filename_suffix("log")
         .max_log_files(7)
-        .build(&dir)
+        .build(dir)
         .with_context(|| format!("failed to initialize log appender in {}", dir.display()))?;
 
     let (file_writer, guard) = tracing_appender::non_blocking(appender);

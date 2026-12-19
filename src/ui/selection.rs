@@ -1,6 +1,6 @@
 use egui::{CursorIcon, Pos2, Rect, Vec2, pos2};
 
-use crate::capture::PixelRect;
+use crate::geometry::PixelRect;
 
 const CORNER_HIT_RADIUS: f32 = 7.0;
 const EDGE_HIT_MARGIN: f32 = 5.0;

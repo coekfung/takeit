@@ -1,23 +1,6 @@
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
-
-use std::sync::Arc;
-
-use anyhow::Result;
-
-use crate::capture::{MonitorGeometry, PixelRect};
-use crate::export::CroppedImage;
-
-#[cfg(target_os = "macos")]
-use macos::PlatformPin;
-#[cfg(target_os = "windows")]
-use windows::PlatformPin;
-
-pub(crate) const FOCUS_BORDER_RGB: (u8, u8, u8) = (14, 165, 233);
-pub(crate) const FOCUS_BORDER_WIDTH: f64 = 2.0;
-pub(crate) const RESIZE_MARGIN: f64 = 8.0;
+pub const FOCUS_BORDER_RGB: (u8, u8, u8) = (14, 165, 233);
+pub const FOCUS_BORDER_WIDTH: f64 = 2.0;
+pub const RESIZE_MARGIN: f64 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinEvent {
@@ -28,7 +11,7 @@ pub enum PinEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(isize)]
-pub(crate) enum MenuCommand {
+pub enum MenuCommand {
     Copy = 1,
     Save = 2,
     ResetSize = 3,
@@ -36,7 +19,7 @@ pub(crate) enum MenuCommand {
 }
 
 impl MenuCommand {
-    pub(crate) fn from_tag(tag: isize) -> Option<Self> {
+    pub fn from_tag(tag: isize) -> Option<Self> {
         match tag {
             1 => Some(Self::Copy),
             2 => Some(Self::Save),
@@ -47,32 +30,8 @@ impl MenuCommand {
     }
 }
 
-pub struct Pin {
-    _window: PlatformPin,
-    image: CroppedImage,
-}
-
-impl Pin {
-    pub fn open(
-        image: CroppedImage,
-        monitor: MonitorGeometry,
-        region: PixelRect,
-        on_event: Arc<dyn Fn(PinEvent) + Send + Sync>,
-    ) -> Result<Self> {
-        let window = PlatformPin::new(&image, monitor, region, on_event)?;
-        Ok(Self {
-            _window: window,
-            image,
-        })
-    }
-
-    pub fn image(&self) -> &CroppedImage {
-        &self.image
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResizeEdge {
+pub enum ResizeEdge {
     Top,
     Bottom,
     Left,
@@ -85,7 +44,7 @@ pub(crate) enum ResizeEdge {
 
 /// Top-left origin rectangle (`left < right`, `top < bottom`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PinRect {
+pub struct PinRect {
     pub left: f64,
     pub top: f64,
     pub right: f64,
@@ -93,30 +52,24 @@ pub(crate) struct PinRect {
 }
 
 impl PinRect {
-    pub(crate) fn width(self) -> f64 {
+    pub fn width(self) -> f64 {
         self.right - self.left
     }
 
-    pub(crate) fn height(self) -> f64 {
+    pub fn height(self) -> f64 {
         self.bottom - self.top
     }
 
-    pub(crate) fn center_x(self) -> f64 {
+    pub fn center_x(self) -> f64 {
         (self.left + self.right) * 0.5
     }
 
-    pub(crate) fn center_y(self) -> f64 {
+    pub fn center_y(self) -> f64 {
         (self.top + self.bottom) * 0.5
     }
 }
 
-pub(crate) fn hit_test_edge(
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    margin: f64,
-) -> Option<ResizeEdge> {
+pub fn hit_test_edge(x: f64, y: f64, width: f64, height: f64, margin: f64) -> Option<ResizeEdge> {
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
@@ -139,46 +92,7 @@ pub(crate) fn hit_test_edge(
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn candidate_size_from_delta(
-    start: PinRect,
-    edge: ResizeEdge,
-    dx: f64,
-    dy: f64,
-) -> (f64, f64) {
-    let w = start.width();
-    let h = start.height();
-    match edge {
-        ResizeEdge::Left => (w - dx, h),
-        ResizeEdge::Right => (w + dx, h),
-        ResizeEdge::Top => (w, h - dy),
-        ResizeEdge::Bottom => (w, h + dy),
-        ResizeEdge::TopLeft => (w - dx, h - dy),
-        ResizeEdge::TopRight => (w + dx, h - dy),
-        ResizeEdge::BottomLeft => (w - dx, h + dy),
-        ResizeEdge::BottomRight => (w + dx, h + dy),
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn candidate_size_from_rect(
-    start: PinRect,
-    edge: ResizeEdge,
-    proposed: PinRect,
-) -> (f64, f64) {
-    match edge {
-        ResizeEdge::Left => (start.right - proposed.left, start.height()),
-        ResizeEdge::Right => (proposed.right - start.left, start.height()),
-        ResizeEdge::Top => (start.width(), start.bottom - proposed.top),
-        ResizeEdge::Bottom => (start.width(), proposed.bottom - start.top),
-        ResizeEdge::TopLeft => (start.right - proposed.left, start.bottom - proposed.top),
-        ResizeEdge::TopRight => (proposed.right - start.left, start.bottom - proposed.top),
-        ResizeEdge::BottomLeft => (start.right - proposed.left, proposed.bottom - start.top),
-        ResizeEdge::BottomRight => (proposed.right - start.left, proposed.bottom - start.top),
-    }
-}
-
-pub(crate) fn resize_proportional(
+pub fn resize_proportional(
     start: PinRect,
     edge: ResizeEdge,
     cand_w: f64,
@@ -271,7 +185,7 @@ pub(crate) fn resize_proportional(
     }
 }
 
-pub(crate) fn reset_size_centered(current: PinRect, target_w: f64, target_h: f64) -> PinRect {
+pub fn reset_size_centered(current: PinRect, target_w: f64, target_h: f64) -> PinRect {
     let left = current.center_x() - target_w * 0.5;
     let top = current.center_y() - target_h * 0.5;
     PinRect {

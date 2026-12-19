@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use egui::{CursorIcon, Event, Key, Modifiers, PointerButton, pos2};
@@ -17,95 +18,227 @@ use objc2_foundation::{
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
-use tracing::trace;
+use tracing::{error, trace};
 
-use super::{OverlayBackend, key_down};
-use crate::AppEvent::{self, OverlayInput};
-use crate::capture::render::{EguiFrame, MetalRenderer};
-use crate::capture::{CapturedMonitor, MonitorGeometry};
-use crate::platform::AppProxy;
+use super::app;
+use super::capture::{self, CapturedScreen};
+use super::render::MetalRenderer;
+use crate::capture::{CaptureOutcome, finish_action};
+use crate::geometry::MonitorGeometry;
+use crate::ui::{OverlayUi, UiEffects};
+
+type EventCallback = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
 
 const KEYCODE_RETURN: u16 = 36;
 const KEYCODE_ESCAPE: u16 = 53;
 const KEYCODE_KP_ENTER: u16 = 76;
 
-pub struct MacOverlay {
-    mtm: MainThreadMarker,
-    renderer: MetalRenderer,
-    proxy: AppProxy<AppEvent>,
-    window: Option<Retained<OverlayWindow>>,
+pub struct CaptureEvent(CaptureEventKind);
+
+enum CaptureEventKind {
+    Captured {
+        generation: u64,
+        result: Result<CapturedScreen>,
+    },
+    Input(Event),
+    RedrawRequested,
+    CloseRequested,
 }
 
-impl Drop for MacOverlay {
-    fn drop(&mut self) {
-        if let Some(window) = &self.window {
-            window.close_overlay();
+enum CaptureState {
+    Idle,
+    Capturing {
+        generation: u64,
+        renderer: MetalRenderer,
+        on_event: EventCallback,
+    },
+    Active(Box<ActiveSession>),
+}
+
+pub struct CaptureHost {
+    generation: u64,
+    state: CaptureState,
+}
+
+impl CaptureHost {
+    pub fn new() -> Self {
+        Self {
+            generation: 0,
+            state: CaptureState::Idle,
         }
     }
-}
 
-impl OverlayBackend for MacOverlay {
-    type Resources = ();
+    pub fn on_app_ready(&mut self) {
+        let _ = app::ensure_screen_capture_permission(false);
+    }
 
-    fn new(_: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
-        let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
-        let renderer = MetalRenderer::new()?;
+    pub fn start(&mut self, on_event: EventCallback) -> Result<()> {
+        if !matches!(self.state, CaptureState::Idle) {
+            return Ok(());
+        }
+        if !app::ensure_screen_capture_permission(true) {
+            return Ok(());
+        }
+        let _mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
+
+        let target_display = capture::current_display_id();
+        self.generation += 1;
+        let generation = self.generation;
+
+        // Kick off ScreenCaptureKit before initializing Metal so both overlap.
+        let capture_cb = Arc::clone(&on_event);
+        capture::start_capture(target_display, move |result| {
+            capture_cb(CaptureEvent(CaptureEventKind::Captured {
+                generation,
+                result,
+            }));
+        });
+
+        let renderer = MetalRenderer::new().context("failed to initialize overlay")?;
         trace!("Metal renderer initialized");
-        Ok(Self {
-            mtm,
+        self.state = CaptureState::Capturing {
+            generation,
             renderer,
-            proxy,
-            window: None,
-        })
-    }
-
-    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
-        let geom = monitor.geometry;
-        self.renderer.upload_screenshot(monitor)?;
-        trace!(id = geom.id, "screenshot uploaded");
-        let window =
-            OverlayWindow::new(self.mtm, geom, self.renderer.device(), self.proxy.clone())?;
-        if let Some(previous) = self.window.replace(window) {
-            previous.close_overlay();
-        }
-        trace!(id = geom.id, "macOS overlay surface attached");
+            on_event,
+        };
         Ok(())
     }
 
-    fn present(&self) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        // Closing a focused pin may have hidden the app.
-        NSApplication::sharedApplication(self.mtm).unhideWithoutActivation();
-        window.orderFrontRegardless();
-        window.makeKeyAndOrderFront(None);
-    }
-
-    fn request_redraw(&self) {
-        if let Some(window) = &self.window {
-            window.view().request_redraw();
+    pub fn handle_event(&mut self, event: CaptureEvent) -> Option<CaptureOutcome> {
+        match event.0 {
+            CaptureEventKind::Captured { generation, result } => {
+                if !matches!(self.state, CaptureState::Capturing { generation: g, .. } if g == generation)
+                {
+                    return None;
+                }
+                let CaptureState::Capturing {
+                    renderer, on_event, ..
+                } = std::mem::replace(&mut self.state, CaptureState::Idle)
+                else {
+                    unreachable!();
+                };
+                match result.and_then(|screen| ActiveSession::open(screen, renderer, on_event)) {
+                    Ok(session) => self.state = CaptureState::Active(Box::new(session)),
+                    Err(err) => error!("failed to open overlay: {err:#}"),
+                }
+                None
+            }
+            CaptureEventKind::Input(input) => {
+                let CaptureState::Active(session) = &mut self.state else {
+                    return None;
+                };
+                let outcome = session.handle_input(input);
+                if outcome.is_some() {
+                    // Drop the overlay before export or pinning.
+                    self.state = CaptureState::Idle;
+                }
+                outcome
+            }
+            CaptureEventKind::RedrawRequested => {
+                let CaptureState::Active(session) = &mut self.state else {
+                    return None;
+                };
+                let outcome = session.render();
+                if outcome.is_some() {
+                    self.state = CaptureState::Idle;
+                }
+                outcome
+            }
+            CaptureEventKind::CloseRequested => {
+                self.state = CaptureState::Idle;
+                None
+            }
         }
     }
 
-    fn set_cursor(&mut self, cursor: CursorIcon) {
-        if let Some(window) = &self.window {
-            window.view().set_cursor(cursor);
-        }
-    }
-
-    fn render(&mut self, mut frame: EguiFrame) -> Result<()> {
-        let Some(window) = &self.window else {
-            frame.textures_delta.clear();
-            return Ok(());
-        };
-        self.renderer.render(window.layer(), frame)
+    pub fn cancel(&mut self) {
+        self.state = CaptureState::Idle;
     }
 }
 
-/// The event proxy and typed content view retained by each overlay window.
+struct ActiveSession {
+    screen: CapturedScreen,
+    renderer: MetalRenderer,
+    window: Retained<OverlayWindow>,
+    ui: OverlayUi,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.window.close_overlay();
+    }
+}
+
+impl ActiveSession {
+    /// Render the undimmed screenshot before showing the window to avoid a blank first frame.
+    fn open(
+        screen: CapturedScreen,
+        mut renderer: MetalRenderer,
+        on_event: EventCallback,
+    ) -> Result<Self> {
+        let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
+        let geom = screen.geometry;
+        renderer.bind_screenshot(screen.iosurface())?;
+        trace!(id = geom.id, "IOSurface bound as Metal texture");
+
+        let window = OverlayWindow::new(mtm, geom, renderer.device(), on_event)?;
+        let mut ui = OverlayUi::new(geom);
+        let (frame, cursor) = ui.render_initial();
+        window.view().set_cursor(cursor);
+        renderer.render(window.layer(), frame)?;
+
+        // Closing a focused pin may have hidden the app.
+        NSApplication::sharedApplication(mtm).unhideWithoutActivation();
+        window.orderFrontRegardless();
+        window.makeKeyAndOrderFront(None);
+        // Attach the display link only after fallible setup succeeds so `Drop` always invalidates it.
+        window.view().attach_display_link();
+
+        ui.start_fade_in();
+        window.view().request_redraw();
+        trace!(id = geom.id, "macOS overlay opened");
+        Ok(Self {
+            screen,
+            renderer,
+            window,
+            ui,
+        })
+    }
+
+    fn handle_input(&mut self, event: Event) -> Option<CaptureOutcome> {
+        let effects = self.ui.handle_input(event);
+        self.apply_effects(effects)
+    }
+
+    fn render(&mut self) -> Option<CaptureOutcome> {
+        let (frame, effects) = self.ui.render();
+        if let Some(frame) = frame
+            && let Err(err) = self.renderer.render(self.window.layer(), frame)
+        {
+            error!("overlay render failed: {err:#}");
+        }
+        self.apply_effects(effects)
+    }
+
+    fn apply_effects(&mut self, effects: UiEffects) -> Option<CaptureOutcome> {
+        if let Some(cursor) = effects.cursor {
+            self.window.view().set_cursor(cursor);
+        }
+        if let Some(action) = effects.action {
+            return Some(finish_action(action, self.screen.geometry, |region| {
+                self.screen.crop(region)
+            }));
+        }
+        if effects.redraw {
+            self.window.view().request_redraw();
+        }
+        None
+    }
+}
+
+/// The event callback and typed content view retained by each overlay window.
 struct WindowIvars {
-    proxy: AppProxy<AppEvent>,
+    on_event: EventCallback,
     view: Retained<OverlayView>,
 }
 
@@ -122,12 +255,19 @@ define_class!(
             true
         }
 
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+
         #[unsafe(method(becomeKeyWindow))]
         fn become_key_window(&self) {
             unsafe {
                 let _: () = msg_send![super(self), becomeKeyWindow];
             }
-            self.ivars().proxy.send(OverlayInput(Event::WindowFocused(true)));
+            let view = self.view();
+            view.emit(Event::WindowFocused(true));
+            view.apply_cursor();
         }
 
         #[unsafe(method(resignKeyWindow))]
@@ -135,19 +275,19 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), resignKeyWindow];
             }
-            self.ivars().proxy.send(OverlayInput(Event::WindowFocused(false)));
+            self.view().emit(Event::WindowFocused(false));
         }
 
         #[unsafe(method(performClose:))]
         fn perform_close(&self, _sender: Option<&AnyObject>) {
-            self.ivars().proxy.send(AppEvent::OverlayCloseRequested);
+            (self.ivars().on_event)(CaptureEvent(CaptureEventKind::CloseRequested));
         }
     }
 );
 
 /// The view's Metal layer, input state, and display link.
 struct ViewIvars {
-    proxy: AppProxy<AppEvent>,
+    on_event: EventCallback,
     layer: Retained<CAMetalLayer>,
     cursor_icon: Cell<CursorIcon>,
     cursor: RefCell<Retained<NSCursor>>,
@@ -219,7 +359,7 @@ define_class!(
             if let Some(link) = self.ivars().display_link.borrow().as_ref() {
                 link.setPaused(true);
             }
-            self.ivars().proxy.send(AppEvent::OverlayRedrawRequested);
+            (self.ivars().on_event)(CaptureEvent(CaptureEventKind::RedrawRequested));
         }
 
         #[unsafe(method(mouseExited:))]
@@ -280,7 +420,7 @@ impl OverlayView {
         frame: NSRect,
         geometry: MonitorGeometry,
         device: &ProtocolObject<dyn MTLDevice>,
-        proxy: AppProxy<AppEvent>,
+        on_event: EventCallback,
     ) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(device));
@@ -294,7 +434,7 @@ impl OverlayView {
         ));
 
         let this = mtm.alloc::<Self>().set_ivars(ViewIvars {
-            proxy,
+            on_event,
             layer,
             cursor_icon: Cell::new(CursorIcon::Crosshair),
             cursor: RefCell::new(NSCursor::crosshairCursor()),
@@ -309,7 +449,7 @@ impl OverlayView {
     }
 
     fn emit(&self, event: Event) {
-        self.ivars().proxy.send(OverlayInput(event));
+        (self.ivars().on_event)(CaptureEvent(CaptureEventKind::Input(event)));
     }
 
     /// Attach after window placement so the link tracks the target monitor.
@@ -392,13 +532,15 @@ impl OverlayWindow {
         mtm: MainThreadMarker,
         geometry: MonitorGeometry,
         device: &ProtocolObject<dyn MTLDevice>,
-        proxy: AppProxy<AppEvent>,
+        on_event: EventCallback,
     ) -> Result<Retained<Self>> {
         let frame = cocoa_frame_for(mtm, geometry);
         let view_frame = NSRect::new(NSPoint::ZERO, frame.size);
-        let view = OverlayView::new(mtm, view_frame, geometry, device, proxy.clone());
+        let view = OverlayView::new(mtm, view_frame, geometry, device, Arc::clone(&on_event));
 
-        let alloc = mtm.alloc::<Self>().set_ivars(WindowIvars { proxy, view });
+        let alloc = mtm
+            .alloc::<Self>()
+            .set_ivars(WindowIvars { on_event, view });
         let window: Option<Retained<Self>> = unsafe {
             msg_send![
                 super(alloc),
@@ -429,7 +571,6 @@ impl OverlayWindow {
         // Re-apply frame after raising level so macOS does not clamp below the menu bar.
         window.setFrame_display(frame, false);
         view.updateTrackingAreas();
-        view.attach_display_link();
 
         Ok(window)
     }
@@ -449,6 +590,16 @@ impl OverlayWindow {
         self.view().stop_display_link();
         self.orderOut(None);
         self.close();
+    }
+}
+
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
     }
 }
 

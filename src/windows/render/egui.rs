@@ -20,11 +20,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::s;
 
-use super::{EguiFrame, color32_as_bytes};
-use crate::capture::render::d3d11::{
+use super::{
     D3d11Device, blob_slice, compile_shader, create_constant_buffer, create_ps,
     create_rgba_texture, create_sampler, create_vs, update_dynamic_buffer,
 };
+use crate::ui::frame::{EguiFrame, color32_as_bytes};
 
 const SHADER_SOURCE: &str = include_str!("egui.hlsl");
 
@@ -42,7 +42,7 @@ struct EguiTexture {
 }
 
 /// Owns the pipeline and the textures referenced by egui meshes.
-pub struct EguiPipeline {
+pub(super) struct EguiPipeline {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layout: ID3D11InputLayout,
@@ -53,7 +53,7 @@ pub struct EguiPipeline {
 }
 
 impl EguiPipeline {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub(super) fn new(device: &ID3D11Device) -> Result<Self> {
         let vs_blob = compile_shader(SHADER_SOURCE, "egui_vs\0", "vs_5_0\0")?;
         let ps_blob = compile_shader(SHADER_SOURCE, "egui_fs\0", "ps_5_0\0")?;
 
@@ -121,7 +121,11 @@ impl EguiPipeline {
         })
     }
 
-    pub fn update_textures(&mut self, gpu: &D3d11Device, delta: &mut TexturesDelta) -> Result<()> {
+    pub(super) fn update_textures(
+        &mut self,
+        gpu: &D3d11Device,
+        delta: &mut TexturesDelta,
+    ) -> Result<()> {
         for (id, deltas) in delta.set.drain() {
             for image_delta in deltas {
                 let ImageData::Color(image) = image_delta.image;
@@ -171,7 +175,7 @@ impl EguiPipeline {
         Ok(())
     }
 
-    pub fn draw(
+    pub(super) fn draw(
         &self,
         gpu: &D3d11Device,
         size: [u32; 2],
@@ -241,7 +245,7 @@ impl EguiPipeline {
         Ok(())
     }
 
-    pub fn free_textures(&mut self, delta: &mut TexturesDelta) {
+    pub(super) fn free_textures(&mut self, delta: &mut TexturesDelta) {
         for id in delta.free.drain() {
             self.textures.remove(&id);
         }

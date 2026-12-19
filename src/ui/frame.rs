@@ -1,8 +1,3 @@
-#[cfg(target_os = "windows")]
-pub(super) mod d3d11;
-#[cfg(target_os = "macos")]
-pub(super) mod metal;
-
 use egui::epaint::{Primitive, Vertex};
 use egui::{ClippedPrimitive, Color32, Rect, TextureId, TexturesDelta};
 
@@ -14,24 +9,24 @@ pub struct EguiFrame {
     pub textures_delta: TexturesDelta,
 }
 
-struct DrawCmd {
+pub struct DrawCmd {
     /// `[min_x, min_y, max_x, max_y]` in framebuffer pixels.
-    scissor: [u32; 4],
-    texture_id: TextureId,
-    vertex_offset: usize,
-    index_offset: usize,
-    index_count: usize,
+    pub scissor: [u32; 4],
+    pub texture_id: TextureId,
+    pub vertex_offset: usize,
+    pub index_offset: usize,
+    pub index_count: usize,
 }
 
-struct EguiBatch {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    draws: Vec<DrawCmd>,
+pub struct EguiBatch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub draws: Vec<DrawCmd>,
 }
 
 impl EguiFrame {
     /// Pack meshes in paint order, keeping each mesh's indices relative to its first vertex.
-    fn batch(&self, [width, height]: [u32; 2]) -> EguiBatch {
+    pub fn batch(&self, [width, height]: [u32; 2]) -> EguiBatch {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut draws = Vec::new();
@@ -69,7 +64,7 @@ impl EguiFrame {
     }
 }
 
-fn color32_as_bytes(pixels: &[Color32]) -> &[u8] {
+pub fn color32_as_bytes(pixels: &[Color32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }
 }
 

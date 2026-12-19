@@ -3,11 +3,17 @@
 mod capture;
 mod config;
 mod export;
+mod geometry;
 mod hotkey;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos;
 mod pin;
 mod platform;
 mod tray;
+mod ui;
+#[cfg(target_os = "windows")]
+mod windows;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -15,27 +21,24 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::process::Command;
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::sync::Arc;
 
 use anyhow::{Context, Error, Result};
 use rust_i18n::t;
 use tracing::{error, info};
 
-use crate::capture::{CaptureOutcome, CaptureSession, NativeOverlay, OverlayBackend};
+use crate::capture::CaptureOutcome;
 use crate::config::{Config, Language, LogLevel};
+use crate::export::CroppedImage;
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::pin::{Pin, PinEvent};
-use crate::platform::{AppHandler, AppProxy, LoopControl};
+use crate::pin::PinEvent;
+use crate::platform::{AppHandler, AppProxy, CaptureEvent, CaptureHost, LoopControl, PinWindow};
 use crate::tray::{Tray, TrayAction};
 
-#[derive(Debug)]
 enum AppEvent {
     Hotkey(HotkeyAction),
     Tray(TrayAction),
-    OverlayInput(egui::Event),
-    OverlayRedrawRequested,
-    OverlayCloseRequested,
+    Capture(CaptureEvent),
     Pin(u64, PinEvent),
 }
 
@@ -45,14 +48,18 @@ enum ExitAction {
     Restart,
 }
 
+struct Pin {
+    image: CroppedImage,
+    _window: PinWindow,
+}
+
 struct App {
     config: Config,
     hotkeys: Option<Hotkeys>,
     tray: Option<Tray>,
-    session: Option<CaptureSession<NativeOverlay>>,
+    capture: CaptureHost,
     pins: HashMap<u64, Pin>,
     next_pin_id: u64,
-    overlay_resources: <NativeOverlay as OverlayBackend>::Resources,
     exit_action: ExitAction,
     fatal_error: Option<Error>,
 }
@@ -63,46 +70,21 @@ impl App {
             config,
             hotkeys: None,
             tray: None,
-            session: None,
+            capture: CaptureHost::new(),
             pins: HashMap::new(),
             next_pin_id: 1,
-            overlay_resources: Default::default(),
             exit_action: ExitAction::Quit,
             fatal_error: None,
         }
     }
 
     fn start_capture(&mut self, proxy: &AppProxy<AppEvent>) -> Result<()> {
-        if self.session.is_some() {
-            return Ok(());
-        }
-        #[cfg(target_os = "macos")]
-        if !ensure_macos_screen_capture_permission(true) {
-            return Ok(());
-        }
-
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || capture::capture_current(tx));
-        // Initialize the renderer while the capture thread reads the screen.
-        let backend = NativeOverlay::new(&mut self.overlay_resources, proxy.clone())
-            .context("failed to initialize overlay")?;
-        let session = CaptureSession::open(rx, backend).context("failed to open overlay")?;
-        self.session = Some(session);
-        Ok(())
-    }
-
-    /// Both input and redraws can finish a capture. Drop the overlay before export or pinning.
-    fn update_capture(
-        &mut self,
-        proxy: &AppProxy<AppEvent>,
-        update: impl FnOnce(&mut CaptureSession<NativeOverlay>) -> Option<CaptureOutcome>,
-    ) {
-        if let Some(outcome) = self.session.as_mut().and_then(update) {
-            self.session = None;
-            if let Err(err) = self.finish_capture(proxy, outcome) {
-                error!("{err:#}");
-            }
-        }
+        let capture_proxy = proxy.clone();
+        self.capture
+            .start(Arc::new(move |event| {
+                capture_proxy.send(AppEvent::Capture(event));
+            }))
+            .context("failed to start capture")
     }
 
     fn finish_capture(
@@ -139,14 +121,20 @@ impl App {
                 let width = image.width;
                 let height = image.height;
                 let pin_proxy = proxy.clone();
-                let pin = Pin::open(
-                    image,
+                let window = PinWindow::open(
+                    &image,
                     monitor,
                     region,
                     Arc::new(move |event| pin_proxy.send(AppEvent::Pin(id, event))),
                 )
                 .context("failed to open pin window")?;
-                self.pins.insert(id, pin);
+                self.pins.insert(
+                    id,
+                    Pin {
+                        image,
+                        _window: window,
+                    },
+                );
                 info!(id, width, height, "pinned screenshot");
             }
         }
@@ -160,27 +148,24 @@ impl App {
             }
             PinEvent::Copy => {
                 if let Some(pin) = self.pins.get(&id) {
-                    export::copy_to_clipboard(pin.image())?;
+                    export::copy_to_clipboard(&pin.image)?;
                     info!(
                         id,
-                        width = pin.image().width,
-                        height = pin.image().height,
+                        width = pin.image.width,
+                        height = pin.image.height,
                         "copied pinned screenshot to clipboard"
                     );
                 }
             }
             PinEvent::Save => {
                 if let Some(pin) = self.pins.get(&id) {
-                    let path = export::save_to_dir(
-                        pin.image(),
-                        &self.config.save_dir,
-                        self.config.format,
-                    )?;
+                    let path =
+                        export::save_to_dir(&pin.image, &self.config.save_dir, self.config.format)?;
                     info!(
                         id,
                         path = %path.display(),
-                        width = pin.image().width,
-                        height = pin.image().height,
+                        width = pin.image.width,
+                        height = pin.image.height,
                         "saved pinned screenshot"
                     );
                 }
@@ -191,7 +176,7 @@ impl App {
 
     fn fail(&mut self, control: &mut LoopControl, err: Error) {
         self.fatal_error = Some(err);
-        self.session = None;
+        self.capture.cancel();
         self.pins.clear();
         self.hotkeys = None;
         self.tray = None;
@@ -200,7 +185,7 @@ impl App {
 
     fn exit(&mut self, control: &mut LoopControl, action: ExitAction) {
         self.exit_action = action;
-        self.session = None;
+        self.capture.cancel();
         self.pins.clear();
         self.hotkeys = None;
         self.tray = None;
@@ -234,8 +219,7 @@ impl AppHandler<AppEvent> for App {
         }) {
             Ok(tray) => {
                 self.tray = Some(tray);
-                #[cfg(target_os = "macos")]
-                let _ = ensure_macos_screen_capture_permission(false);
+                self.capture.on_app_ready();
             }
             Err(err) => self.fail(control, err.context("failed to initialize tray")),
         }
@@ -269,13 +253,13 @@ impl AppHandler<AppEvent> for App {
             }
             AppEvent::Tray(TrayAction::Restart) => self.exit(control, ExitAction::Restart),
             AppEvent::Tray(TrayAction::Quit) => self.exit(control, ExitAction::Quit),
-            AppEvent::OverlayInput(input) => {
-                self.update_capture(proxy, |session| session.handle_input(input));
+            AppEvent::Capture(event) => {
+                if let Some(outcome) = self.capture.handle_event(event)
+                    && let Err(err) = self.finish_capture(proxy, outcome)
+                {
+                    error!("{err:#}");
+                }
             }
-            AppEvent::OverlayRedrawRequested => {
-                self.update_capture(proxy, CaptureSession::render);
-            }
-            AppEvent::OverlayCloseRequested => self.session = None,
             AppEvent::Pin(id, event) => {
                 if let Err(err) = self.handle_pin_event(id, event) {
                     error!("{err:#}");
@@ -283,24 +267,6 @@ impl AppHandler<AppEvent> for App {
             }
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_macos_screen_capture_permission(notify: bool) -> bool {
-    use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-
-    if CGPreflightScreenCaptureAccess() {
-        return true;
-    }
-    CGRequestScreenCaptureAccess();
-    tracing::warn!("screen recording permission not granted");
-    if notify {
-        platform::show_error(
-            &t!("dialog.permission_title"),
-            &t!("dialog.screen_capture_permission_macos"),
-        );
-    }
-    false
 }
 
 fn install_panic_hook() {
@@ -330,6 +296,11 @@ fn restart_self() -> Result<()> {
     Ok(())
 }
 
+fn init_logging(level: LogLevel) -> Result<tracing_appender::non_blocking::WorkerGuard> {
+    let dir = platform::log_dir()?;
+    logging::init(level, &dir)
+}
+
 fn run(config: Config) -> Result<ExitAction> {
     let app = platform::run_app(App::new(config)).context("event loop exited with error")?;
     if let Some(err) = app.fatal_error {
@@ -345,7 +316,7 @@ fn main() -> Result<()> {
     let config = match Config::load() {
         Ok(loaded) => loaded,
         Err(err) => {
-            let guard = logging::init(LogLevel::default()).ok();
+            let guard = init_logging(LogLevel::default()).ok();
             error!("{err:#}");
             drop(guard);
             notify_fatal(&format!("{err:#}"));
@@ -355,7 +326,7 @@ fn main() -> Result<()> {
 
     rust_i18n::set_locale(&config.language.resolve());
 
-    let guard = match logging::init(config.log_level) {
+    let guard = match init_logging(config.log_level) {
         Ok(guard) => guard,
         Err(err) => {
             notify_fatal(&format!("{err:#}"));

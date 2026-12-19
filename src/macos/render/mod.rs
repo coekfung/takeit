@@ -1,10 +1,14 @@
+mod egui;
+mod screenshot;
+
 use std::ptr::NonNull;
 
+use ::egui::{TextureFilter, TextureOptions, TextureWrapMode};
 use anyhow::{Context, Result, bail};
-use egui::{TextureFilter, TextureOptions, TextureWrapMode};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin,
@@ -15,19 +19,18 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use super::EguiFrame;
-use super::egui::metal::EguiPipeline;
-use super::screenshot::metal::ScreenshotPipeline;
-use crate::capture::CapturedMonitor;
+use crate::ui::EguiFrame;
+use egui::EguiPipeline;
+use screenshot::ScreenshotPipeline;
 
 // Compile both shaders in one Metal library during capture.
 const SHADER_SOURCE: &str = concat!(
-    include_str!("screenshot/screenshot.metal"),
+    include_str!("screenshot.metal"),
     "\n",
-    include_str!("egui/egui.metal")
+    include_str!("egui.metal")
 );
 
-pub struct MetalRenderer {
+pub(super) struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     screenshot: ScreenshotPipeline,
@@ -35,7 +38,7 @@ pub struct MetalRenderer {
 }
 
 impl MetalRenderer {
-    pub fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("Metal device unavailable")?;
         let queue = device
             .newCommandQueue()
@@ -54,15 +57,15 @@ impl MetalRenderer {
         })
     }
 
-    pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+    pub(super) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
     }
 
-    pub fn upload_screenshot(&mut self, monitor: &CapturedMonitor) -> Result<()> {
-        self.screenshot.upload(&self.device, monitor)
+    pub(super) fn bind_screenshot(&mut self, surface: &IOSurfaceRef) -> Result<()> {
+        self.screenshot.bind_iosurface(&self.device, surface)
     }
 
-    pub fn render(&mut self, layer: &CAMetalLayer, mut frame: EguiFrame) -> Result<()> {
+    pub(super) fn render(&mut self, layer: &CAMetalLayer, mut frame: EguiFrame) -> Result<()> {
         let result = autoreleasepool(|_| {
             self.egui
                 .update_textures(&self.device, &mut frame.textures_delta)?;
@@ -136,7 +139,7 @@ impl MetalRenderer {
     }
 }
 
-pub(super) fn build_pipeline(
+fn build_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
     vs_name: &str,
@@ -173,7 +176,7 @@ pub(super) fn build_pipeline(
         })
 }
 
-pub(super) fn create_rgba_texture(
+fn create_rgba_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     width: usize,
     height: usize,
@@ -195,7 +198,7 @@ pub(super) fn create_rgba_texture(
         .context("failed to allocate Metal texture")
 }
 
-pub(super) fn upload_region(
+fn upload_region(
     texture: &ProtocolObject<dyn MTLTexture>,
     x: usize,
     y: usize,
@@ -221,7 +224,7 @@ pub(super) fn upload_region(
     }
 }
 
-pub(super) fn create_sampler(
+fn create_sampler(
     device: &ProtocolObject<dyn MTLDevice>,
     options: TextureOptions,
 ) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>> {

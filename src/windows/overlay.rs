@@ -1,12 +1,11 @@
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 use anyhow::{Context, Result};
 use egui::{CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, pos2};
-use tracing::trace;
+use tracing::{error, trace};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
@@ -31,87 +30,150 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use super::{OverlayBackend, key_down};
-use crate::AppEvent::{self, OverlayInput};
-use crate::capture::render::{D3d11Renderer, D3d11Target, DeviceCache, EguiFrame};
-use crate::capture::{CapturedMonitor, MonitorGeometry};
-use crate::platform::AppProxy;
+use super::app::to_wide;
+use super::capture::{self, CapturedMonitor};
+use super::render::{D3d11Renderer, D3d11Target, DeviceCache};
+use crate::capture::{CaptureOutcome, finish_action};
+use crate::geometry::MonitorGeometry;
+use crate::ui::{OverlayUi, UiEffects};
 
-struct WinSurface {
+type EventCallback = Arc<dyn Fn(CaptureEvent) + Send + Sync>;
+
+pub struct CaptureEvent(CaptureEventKind);
+
+enum CaptureEventKind {
+    Input(Event),
+    RedrawRequested,
+    CloseRequested,
+}
+
+pub struct CaptureHost {
+    cache: DeviceCache,
+    session: Option<Box<ActiveSession>>,
+}
+
+impl CaptureHost {
+    pub fn new() -> Self {
+        Self {
+            cache: None,
+            session: None,
+        }
+    }
+
+    pub fn on_app_ready(&mut self) {}
+
+    /// Render the undimmed screenshot before showing the window to avoid a blank first frame.
+    pub fn start(&mut self, on_event: EventCallback) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || capture::capture_current(tx));
+        // Initialize D3D11 while the capture thread reads the screen.
+        let mut renderer =
+            D3d11Renderer::new(&mut self.cache).context("failed to initialize overlay")?;
+
+        let monitor = rx
+            .recv()
+            .context("capture thread exited without producing a monitor")?
+            .context("failed to capture screen")?;
+        let geom = monitor.geometry;
+
+        let mut window = WinWindow::new(geom, Arc::clone(&on_event))?;
+        let target = renderer.create_target(window.hwnd, geom.pixel_width, geom.pixel_height)?;
+        renderer.upload_screenshot(&monitor)?;
+        let output = renderer.find_output(geom);
+        let pacer = VsyncPacer::new(output, on_event);
+
+        let mut ui = OverlayUi::new(geom);
+        let (frame, cursor) = ui.render_initial();
+        window.set_cursor(cursor);
+        renderer.render(&target, frame)?;
+
+        window.set_visible(true);
+        window.focus();
+        ui.start_fade_in();
+        pacer.request_redraw();
+
+        self.session = Some(Box::new(ActiveSession {
+            monitor,
+            ui,
+            pacer,
+            target,
+            window,
+            renderer,
+        }));
+        trace!(id = geom.id, "Windows overlay opened");
+        Ok(())
+    }
+
+    pub fn handle_event(&mut self, event: CaptureEvent) -> Option<CaptureOutcome> {
+        let outcome = match event.0 {
+            CaptureEventKind::Input(input) => self.session.as_mut()?.handle_input(input),
+            CaptureEventKind::RedrawRequested => self.session.as_mut()?.render(),
+            CaptureEventKind::CloseRequested => {
+                self.session = None;
+                return None;
+            }
+        };
+        if outcome.is_some() {
+            // Drop the overlay before export or pinning.
+            self.session = None;
+        }
+        outcome
+    }
+
+    pub fn cancel(&mut self) {
+        self.session = None;
+    }
+}
+
+struct ActiveSession {
+    monitor: CapturedMonitor,
+    ui: OverlayUi,
     pacer: VsyncPacer,
     target: D3d11Target,
     window: WinWindow,
-}
-
-pub struct WinOverlay {
-    proxy: AppProxy<AppEvent>,
-    surface: Option<WinSurface>,
     // Drop the surface target before the renderer commits its removal.
     renderer: D3d11Renderer,
 }
 
-impl Drop for WinOverlay {
+impl Drop for ActiveSession {
     fn drop(&mut self) {
-        if let Some(surface) = &self.surface {
-            surface.window.set_visible(false);
-        }
+        self.window.set_visible(false);
     }
 }
 
-impl OverlayBackend for WinOverlay {
-    type Resources = DeviceCache;
-
-    fn new(resources: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
-        Ok(Self {
-            proxy,
-            surface: None,
-            renderer: D3d11Renderer::new(resources)?,
-        })
+impl ActiveSession {
+    fn handle_input(&mut self, event: Event) -> Option<CaptureOutcome> {
+        let effects = self.ui.handle_input(event);
+        self.apply_effects(effects)
     }
 
-    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
-        let geom = monitor.geometry;
-        let window = WinWindow::new(geom, self.proxy.clone())?;
-        let target =
-            self.renderer
-                .create_target(window.hwnd, geom.pixel_width, geom.pixel_height)?;
-        self.renderer.upload_screenshot(monitor)?;
-        let output = self.renderer.find_output(geom);
-        let pacer = VsyncPacer::new(output, self.proxy.clone());
-        self.surface = Some(WinSurface {
-            pacer,
-            target,
-            window,
-        });
-        trace!(id = geom.id, "Windows overlay surface attached");
-        Ok(())
-    }
-
-    fn present(&self) {
-        if let Some(surface) = &self.surface {
-            surface.window.set_visible(true);
-            surface.window.focus();
+    fn render(&mut self) -> Option<CaptureOutcome> {
+        let (frame, effects) = self.ui.render();
+        if let Some(frame) = frame
+            && let Err(err) = self.renderer.render(&self.target, frame)
+        {
+            error!("overlay render failed: {err:#}");
         }
+        self.apply_effects(effects)
     }
 
-    fn request_redraw(&self) {
-        if let Some(surface) = &self.surface {
-            surface.pacer.request_redraw();
+    fn apply_effects(&mut self, effects: UiEffects) -> Option<CaptureOutcome> {
+        if let Some(cursor) = effects.cursor {
+            self.window.set_cursor(cursor);
         }
-    }
-
-    fn set_cursor(&mut self, cursor: CursorIcon) {
-        if let Some(surface) = &mut self.surface {
-            surface.window.set_cursor(cursor);
+        if let Some(action) = effects.action {
+            return Some(finish_action(action, self.monitor.geometry, |region| {
+                self.monitor.crop(region)
+            }));
         }
-    }
-
-    fn render(&mut self, mut frame: EguiFrame) -> Result<()> {
-        let Some(surface) = &self.surface else {
-            frame.textures_delta.clear();
-            return Ok(());
-        };
-        self.renderer.render(&surface.target, frame)
+        if effects.redraw {
+            self.pacer.request_redraw();
+        }
+        None
     }
 }
 
@@ -125,7 +187,7 @@ struct VsyncPacer {
 }
 
 impl VsyncPacer {
-    fn new(output: Option<IDXGIOutput>, proxy: AppProxy<AppEvent>) -> Self {
+    fn new(output: Option<IDXGIOutput>, on_event: EventCallback) -> Self {
         let state = Arc::new((
             Mutex::new(VsyncState {
                 armed: false,
@@ -160,7 +222,7 @@ impl VsyncPacer {
                     }
                     st.armed = false;
                 }
-                proxy.send(AppEvent::OverlayRedrawRequested);
+                on_event(CaptureEvent(CaptureEventKind::RedrawRequested));
             }
         });
         Self { state }
@@ -187,7 +249,7 @@ impl Drop for VsyncPacer {
 
 struct WindowState {
     scale_factor: f32,
-    proxy: AppProxy<AppEvent>,
+    on_event: EventCallback,
     tracking_mouse: AtomicBool,
     cursor: HCURSOR,
 }
@@ -198,7 +260,7 @@ struct WinWindow {
 }
 
 impl WinWindow {
-    fn new(geometry: MonitorGeometry, proxy: AppProxy<AppEvent>) -> Result<Self> {
+    fn new(geometry: MonitorGeometry, on_event: EventCallback) -> Result<Self> {
         let class_name = to_wide(OsStr::new("TakeItOverlayWindow"));
         let title = to_wide(OsStr::new("TakeIt"));
         let hinstance =
@@ -234,7 +296,7 @@ impl WinWindow {
         let cursor = load_cursor(CursorIcon::Crosshair);
         let state = Box::into_raw(Box::new(WindowState {
             scale_factor: geometry.scale_factor.max(1.0),
-            proxy,
+            on_event,
             tracking_mouse: AtomicBool::new(false),
             cursor,
         }));
@@ -314,7 +376,7 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_CLOSE => {
-            state.proxy.send(AppEvent::OverlayCloseRequested);
+            (state.on_event)(CaptureEvent(CaptureEventKind::CloseRequested));
             LRESULT(0)
         }
         WM_PAINT => {
@@ -331,9 +393,9 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            state
-                .proxy
-                .send(OverlayInput(Event::WindowFocused(msg == WM_SETFOCUS)));
+            (state.on_event)(CaptureEvent(CaptureEventKind::Input(Event::WindowFocused(
+                msg == WM_SETFOCUS,
+            ))));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -349,12 +411,14 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             let pos = unpack_pos(lparam, state.scale_factor);
-            state.proxy.send(OverlayInput(Event::PointerMoved(pos)));
+            (state.on_event)(CaptureEvent(CaptureEventKind::Input(Event::PointerMoved(
+                pos,
+            ))));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.store(false, Ordering::Release);
-            state.proxy.send(OverlayInput(Event::PointerGone));
+            (state.on_event)(CaptureEvent(CaptureEventKind::Input(Event::PointerGone)));
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -387,20 +451,32 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 return LRESULT(0);
             };
-            state.proxy.send(OverlayInput(key_down(key)));
+            (state.on_event)(CaptureEvent(CaptureEventKind::Input(key_down(key))));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-fn emit_button(state: &WindowState, lparam: LPARAM, button: PointerButton, pressed: bool) {
-    state.proxy.send(OverlayInput(Event::PointerButton {
-        pos: unpack_pos(lparam, state.scale_factor),
-        button,
-        pressed,
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
         modifiers: Modifiers::NONE,
-    }));
+    }
+}
+
+fn emit_button(state: &WindowState, lparam: LPARAM, button: PointerButton, pressed: bool) {
+    (state.on_event)(CaptureEvent(CaptureEventKind::Input(
+        Event::PointerButton {
+            pos: unpack_pos(lparam, state.scale_factor),
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    )));
 }
 
 /// Convert signed client pixels to egui points. Drags can extend past the window edges.
@@ -422,8 +498,4 @@ fn load_cursor(icon: CursorIcon) -> HCURSOR {
         _ => IDC_ARROW,
     };
     unsafe { LoadCursorW(None, id) }.unwrap_or_default()
-}
-
-fn to_wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
 }

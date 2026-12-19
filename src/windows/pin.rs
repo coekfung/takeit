@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::slice;
 use std::sync::Arc;
 
@@ -33,11 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::capture::{MonitorGeometry, PixelRect};
+use super::app::to_wide;
 use crate::export::CroppedImage;
+use crate::geometry::{MonitorGeometry, PixelRect};
 use crate::pin::{
     FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, PinRect, RESIZE_MARGIN,
-    ResizeEdge, candidate_size_from_rect, hit_test_edge, reset_size_centered, resize_proportional,
+    ResizeEdge, hit_test_edge, reset_size_centered, resize_proportional,
 };
 
 type EventCallback = Arc<dyn Fn(PinEvent) + Send + Sync>;
@@ -67,13 +67,13 @@ impl WindowState {
     }
 }
 
-pub(crate) struct PlatformPin {
+pub struct PinWindow {
     hwnd: HWND,
     state: *mut WindowState,
 }
 
-impl PlatformPin {
-    pub(crate) fn new(
+impl PinWindow {
+    pub fn open(
         image: &CroppedImage,
         monitor: MonitorGeometry,
         region: PixelRect,
@@ -165,7 +165,7 @@ impl PlatformPin {
     }
 }
 
-impl Drop for PlatformPin {
+impl Drop for PinWindow {
     fn drop(&mut self) {
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -203,7 +203,13 @@ fn create_dib(image: &CroppedImage) -> Result<(HDC, HBITMAP, HGDIOBJ)> {
     }
 
     let dst = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), image.rgba.len()) };
-    for (src_px, dst_px) in image.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (src_px, dst_px) in image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
         dst_px[0] = src_px[2];
         dst_px[1] = src_px[1];
         dst_px[2] = src_px[0];
@@ -527,6 +533,19 @@ fn reset_size(hwnd: HWND, state: &WindowState) {
     }
 }
 
+fn candidate_size_from_rect(start: PinRect, edge: ResizeEdge, proposed: PinRect) -> (f64, f64) {
+    match edge {
+        ResizeEdge::Left => (start.right - proposed.left, start.height()),
+        ResizeEdge::Right => (proposed.right - start.left, start.height()),
+        ResizeEdge::Top => (start.width(), start.bottom - proposed.top),
+        ResizeEdge::Bottom => (start.width(), proposed.bottom - start.top),
+        ResizeEdge::TopLeft => (start.right - proposed.left, start.bottom - proposed.top),
+        ResizeEdge::TopRight => (proposed.right - start.left, start.bottom - proposed.top),
+        ResizeEdge::BottomLeft => (start.right - proposed.left, proposed.bottom - start.top),
+        ResizeEdge::BottomRight => (proposed.right - start.left, proposed.bottom - start.top),
+    }
+}
+
 fn edge_from_wmsz(wmsz: u32) -> Option<ResizeEdge> {
     match wmsz {
         WMSZ_LEFT => Some(ResizeEdge::Left),
@@ -561,8 +580,4 @@ fn pin_rect_to_rect(r: PinRect) -> RECT {
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
-}
-
-fn to_wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
 }

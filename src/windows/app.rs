@@ -1,11 +1,8 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::Cell;
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -22,108 +19,41 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use super::{AppHandler, LoopControl};
-
 const WM_APP_WAKE: u32 = WM_APP + 1;
 
 thread_local! {
-    static DRAIN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static WAKE: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
-struct EventQueue<E> {
-    events: VecDeque<E>,
-    scheduled: bool,
-    hwnd: isize,
+pub(crate) struct NativeLoop {
+    msg_hwnd: HWND,
 }
 
-pub struct AppProxy<E: Send + 'static> {
-    queue: Arc<Mutex<EventQueue<E>>>,
-}
-
-impl<E: Send + 'static> Clone for AppProxy<E> {
-    fn clone(&self) -> Self {
-        Self {
-            queue: Arc::clone(&self.queue),
+impl NativeLoop {
+    pub(crate) fn new(on_wake: fn()) -> Result<Self> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        let msg_hwnd = create_message_window()?;
+        WAKE.set(Some(on_wake));
+        Ok(Self { msg_hwnd })
     }
-}
 
-impl<E: Send + 'static> AppProxy<E> {
-    pub fn send(&self, event: E) {
-        let mut queue = self.queue.lock().expect("event queue poisoned");
-        if queue.hwnd == 0 {
-            return;
-        }
-        queue.events.push_back(event);
-        if !queue.scheduled {
-            let hwnd = HWND(queue.hwnd as *mut c_void);
+    pub(crate) fn waker(&self) -> impl Fn() -> bool + Send + 'static {
+        let hwnd_raw = self.msg_hwnd.0 as isize;
+        move || {
+            let hwnd = HWND(hwnd_raw as *mut c_void);
             match unsafe { PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0)) } {
-                Ok(()) => queue.scheduled = true,
-                Err(err) => tracing::error!("failed to wake event loop: {err}"),
-            }
-        }
-    }
-
-    fn next_event(&self) -> Option<E> {
-        let mut queue = self.queue.lock().expect("event queue poisoned");
-        let event = queue.events.pop_front();
-        // Keep the wake active while the handler can enter a nested message loop.
-        if event.is_none() {
-            queue.scheduled = false;
-        }
-        event
-    }
-}
-
-struct DrainGuard;
-
-impl Drop for DrainGuard {
-    fn drop(&mut self) {
-        DRAIN.with(|slot| {
-            slot.borrow_mut().take();
-        });
-    }
-}
-
-pub fn run_app<E: Send + 'static, H: AppHandler<E> + 'static>(mut handler: H) -> Result<H> {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
-
-    let msg_hwnd = create_message_window()?;
-    let queue = Arc::new(Mutex::new(EventQueue {
-        events: VecDeque::new(),
-        scheduled: true,
-        hwnd: msg_hwnd.0 as isize,
-    }));
-    let proxy = AppProxy {
-        queue: Arc::clone(&queue),
-    };
-    let mut control = LoopControl::default();
-
-    handler.on_start(&proxy, &mut control);
-    let handler = if control.is_exiting() {
-        handler
-    } else {
-        let handler_slot = Rc::new(RefCell::new(Some(handler)));
-        let drain_handler = Rc::clone(&handler_slot);
-        let mut drain = move || {
-            let mut guard = drain_handler.borrow_mut();
-            let Some(handler) = guard.as_mut() else {
-                return;
-            };
-            while let Some(event) = proxy.next_event() {
-                handler.on_event(&proxy, &mut control, event);
-                if control.is_exiting() {
-                    unsafe { PostQuitMessage(0) };
-                    break;
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!("failed to wake event loop: {err}");
+                    false
                 }
             }
-        };
-        drain();
-        DRAIN.with(|slot| *slot.borrow_mut() = Some(Box::new(drain)));
-        let guard = DrainGuard;
+        }
+    }
 
+    pub(crate) fn run(&self) {
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             unsafe {
@@ -131,18 +61,20 @@ pub fn run_app<E: Send + 'static, H: AppHandler<E> + 'static>(mut handler: H) ->
                 DispatchMessageW(&msg);
             }
         }
-        drop(guard);
-        handler_slot
-            .borrow_mut()
-            .take()
-            .expect("app handler missing after event loop exit")
-    };
-
-    queue.lock().expect("event queue poisoned").hwnd = 0;
-    unsafe {
-        let _ = DestroyWindow(msg_hwnd);
     }
-    Ok(handler)
+
+    pub(crate) fn stop(&self) {
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+impl Drop for NativeLoop {
+    fn drop(&mut self) {
+        WAKE.set(None);
+        unsafe {
+            let _ = DestroyWindow(self.msg_hwnd);
+        }
+    }
 }
 
 fn create_message_window() -> Result<HWND> {
@@ -182,19 +114,15 @@ unsafe extern "system" fn message_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_APP_WAKE {
-        DRAIN.with(|slot| {
-            if let Ok(mut guard) = slot.try_borrow_mut()
-                && let Some(drain) = guard.as_mut()
-            {
-                drain();
-            }
-        });
+        if let Some(wake) = WAKE.get() {
+            wake();
+        }
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-pub fn cursor_position() -> Option<(i32, i32)> {
+pub(super) fn cursor_position() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt) }.ok()?;
     Some((pt.x, pt.y))
@@ -239,6 +167,6 @@ pub fn show_error(title: &str, message: &str) {
     }
 }
 
-fn to_wide(s: &OsStr) -> Vec<u16> {
+pub(super) fn to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }

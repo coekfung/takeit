@@ -1,8 +1,11 @@
+mod egui;
+mod screenshot;
+
 use std::ffi::c_void;
 use std::mem::size_of;
 
+use ::egui::{TextureFilter, TextureOptions, TextureWrapMode};
 use anyhow::{Context, Result, bail};
-use egui::{TextureFilter, TextureOptions, TextureWrapMode};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
@@ -32,19 +35,20 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::core::{Interface, PCSTR};
 
-use super::EguiFrame;
-use super::egui::d3d11::EguiPipeline;
-use super::screenshot::d3d11::ScreenshotPipeline;
-use crate::capture::{CapturedMonitor, MonitorGeometry};
+use super::capture::CapturedMonitor;
+use crate::geometry::MonitorGeometry;
+use crate::ui::EguiFrame;
+use egui::EguiPipeline;
+use screenshot::ScreenshotPipeline;
 
-pub struct D3d11Target {
+pub(super) struct D3d11Target {
     _target: IDCompositionTarget,
     surface: IDCompositionSurface,
     width: u32,
     height: u32,
 }
 
-pub struct D3d11Renderer {
+pub(super) struct D3d11Renderer {
     composition: IDCompositionDevice,
     rasterizer: ID3D11RasterizerState,
     screenshot: ScreenshotPipeline,
@@ -53,11 +57,11 @@ pub struct D3d11Renderer {
     gpu: D3d11Device,
 }
 
-pub type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
+pub(super) type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
 
-pub(super) struct D3d11Device {
-    pub(super) device: ID3D11Device,
-    pub(super) context: ID3D11DeviceContext,
+struct D3d11Device {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
 }
 
 impl D3d11Device {
@@ -124,7 +128,7 @@ impl Drop for D3d11Renderer {
 }
 
 impl D3d11Renderer {
-    pub fn new(cache: &mut DeviceCache) -> Result<Self> {
+    pub(super) fn new(cache: &mut DeviceCache) -> Result<Self> {
         let gpu = D3d11Device::acquire(cache)?;
         let device = &gpu.device;
 
@@ -152,11 +156,11 @@ impl D3d11Renderer {
         })
     }
 
-    pub fn upload_screenshot(&mut self, monitor: &CapturedMonitor) -> Result<()> {
+    pub(super) fn upload_screenshot(&mut self, monitor: &CapturedMonitor) -> Result<()> {
         self.screenshot.upload(&self.gpu.device, monitor)
     }
 
-    pub fn find_output(&self, geometry: MonitorGeometry) -> Option<IDXGIOutput> {
+    pub(super) fn find_output(&self, geometry: MonitorGeometry) -> Option<IDXGIOutput> {
         let pt = POINT {
             x: geometry.x + (geometry.pixel_width as i32) / 2,
             y: geometry.y + (geometry.pixel_height as i32) / 2,
@@ -181,7 +185,7 @@ impl D3d11Renderer {
         None
     }
 
-    pub fn create_target(&self, hwnd: HWND, width: u32, height: u32) -> Result<D3d11Target> {
+    pub(super) fn create_target(&self, hwnd: HWND, width: u32, height: u32) -> Result<D3d11Target> {
         let target = unsafe { self.composition.CreateTargetForHwnd(hwnd, true) }
             .context("failed to create DirectComposition target")?;
         let surface = unsafe {
@@ -207,7 +211,7 @@ impl D3d11Renderer {
         })
     }
 
-    pub fn render(&mut self, target: &D3d11Target, mut frame: EguiFrame) -> Result<()> {
+    pub(super) fn render(&mut self, target: &D3d11Target, mut frame: EguiFrame) -> Result<()> {
         let size = [target.width, target.height];
         let result = self
             .egui
@@ -280,7 +284,7 @@ impl D3d11Renderer {
     }
 }
 
-pub(super) fn compile_shader(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
+fn compile_shader(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
     let mut code = None;
     let mut err = None;
     let res = unsafe {
@@ -307,30 +311,27 @@ pub(super) fn compile_shader(source: &str, entry: &str, target: &str) -> Result<
     code.context("D3DCompile succeeded without bytecode")
 }
 
-pub(super) fn blob_slice(blob: &ID3DBlob) -> &[u8] {
+fn blob_slice(blob: &ID3DBlob) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
     }
 }
 
-pub(super) fn create_vs(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11VertexShader> {
+fn create_vs(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11VertexShader> {
     let mut shader = None;
     unsafe { device.CreateVertexShader(blob_slice(blob), None, Some(&mut shader)) }
         .context("failed to create D3D11 vertex shader")?;
     shader.context("D3D11 vertex shader missing")
 }
 
-pub(super) fn create_ps(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11PixelShader> {
+fn create_ps(device: &ID3D11Device, blob: &ID3DBlob) -> Result<ID3D11PixelShader> {
     let mut shader = None;
     unsafe { device.CreatePixelShader(blob_slice(blob), None, Some(&mut shader)) }
         .context("failed to create D3D11 pixel shader")?;
     shader.context("D3D11 pixel shader missing")
 }
 
-pub(super) fn create_constant_buffer(
-    device: &ID3D11Device,
-    byte_width: u32,
-) -> Result<ID3D11Buffer> {
+fn create_constant_buffer(device: &ID3D11Device, byte_width: u32) -> Result<ID3D11Buffer> {
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
@@ -344,7 +345,7 @@ pub(super) fn create_constant_buffer(
     buf.context("D3D11 constant buffer missing")
 }
 
-pub(super) fn update_dynamic_buffer<T>(
+fn update_dynamic_buffer<T>(
     context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     value: &T,
@@ -364,7 +365,7 @@ pub(super) fn update_dynamic_buffer<T>(
     Ok(())
 }
 
-pub(super) fn create_rgba_texture(
+fn create_rgba_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -401,10 +402,7 @@ pub(super) fn create_rgba_texture(
     Ok((texture, srv))
 }
 
-pub(super) fn create_sampler(
-    device: &ID3D11Device,
-    options: TextureOptions,
-) -> Result<ID3D11SamplerState> {
+fn create_sampler(device: &ID3D11Device, options: TextureOptions) -> Result<ID3D11SamplerState> {
     let filter = match (options.minification, options.magnification) {
         (TextureFilter::Nearest, TextureFilter::Nearest) => D3D11_FILTER_MIN_MAG_MIP_POINT,
         _ => D3D11_FILTER_MIN_MAG_MIP_LINEAR,

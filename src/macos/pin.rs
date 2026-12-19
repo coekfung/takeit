@@ -19,11 +19,11 @@ use objc2_core_graphics::{
 use objc2_foundation::{MainThreadMarker, NSInteger, NSObject, NSPoint, NSRect, NSSize, NSString};
 use rust_i18n::t;
 
-use crate::capture::{MonitorGeometry, PixelRect};
 use crate::export::CroppedImage;
+use crate::geometry::{MonitorGeometry, PixelRect};
 use crate::pin::{
     FOCUS_BORDER_RGB, FOCUS_BORDER_WIDTH, MenuCommand, PinEvent, PinRect, RESIZE_MARGIN,
-    ResizeEdge, candidate_size_from_delta, hit_test_edge, reset_size_centered, resize_proportional,
+    ResizeEdge, hit_test_edge, reset_size_centered, resize_proportional,
 };
 
 type EventCallback = Arc<dyn Fn(PinEvent) + Send + Sync>;
@@ -46,9 +46,9 @@ define_class!(
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = PinWindowIvars]
-    struct PinWindow;
+    struct NativePinWindow;
 
-    impl PinWindow {
+    impl NativePinWindow {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             true
@@ -375,13 +375,13 @@ impl PinView {
     }
 }
 
-pub(crate) struct PlatformPin {
+pub struct PinWindow {
     mtm: MainThreadMarker,
-    window: Retained<PinWindow>,
+    window: Retained<NativePinWindow>,
 }
 
-impl PlatformPin {
-    pub(crate) fn new(
+impl PinWindow {
+    pub fn open(
         image: &CroppedImage,
         monitor: MonitorGeometry,
         region: PixelRect,
@@ -395,11 +395,11 @@ impl PlatformPin {
         let view_frame = NSRect::new(NSPoint::ZERO, frame.size);
         let view = PinView::new(mtm, view_frame, cg_image, base_size, Arc::clone(&on_event));
 
-        let alloc = mtm.alloc::<PinWindow>().set_ivars(PinWindowIvars {
+        let alloc = mtm.alloc::<NativePinWindow>().set_ivars(PinWindowIvars {
             on_event,
             view: view.clone(),
         });
-        let window: Option<Retained<PinWindow>> = unsafe {
+        let window: Option<Retained<NativePinWindow>> = unsafe {
             msg_send![
                 super(alloc),
                 initWithContentRect: frame,
@@ -435,7 +435,7 @@ impl PlatformPin {
     }
 }
 
-impl Drop for PlatformPin {
+impl Drop for PinWindow {
     fn drop(&mut self) {
         let was_key = self.window.isKeyWindow();
         self.window.orderOut(None);
@@ -443,6 +443,21 @@ impl Drop for PlatformPin {
         if was_key {
             NSApplication::sharedApplication(self.mtm).hide(None);
         }
+    }
+}
+
+fn candidate_size_from_delta(start: PinRect, edge: ResizeEdge, dx: f64, dy: f64) -> (f64, f64) {
+    let w = start.width();
+    let h = start.height();
+    match edge {
+        ResizeEdge::Left => (w - dx, h),
+        ResizeEdge::Right => (w + dx, h),
+        ResizeEdge::Top => (w, h - dy),
+        ResizeEdge::Bottom => (w, h + dy),
+        ResizeEdge::TopLeft => (w - dx, h - dy),
+        ResizeEdge::TopRight => (w + dx, h - dy),
+        ResizeEdge::BottomLeft => (w - dx, h + dy),
+        ResizeEdge::BottomRight => (w + dx, h + dy),
     }
 }
 

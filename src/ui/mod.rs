@@ -1,4 +1,5 @@
 mod fade;
+pub mod frame;
 mod hud;
 mod selection;
 
@@ -6,9 +7,9 @@ use std::time::Instant;
 
 use egui::{CursorIcon, Event, Key, PointerButton, Pos2, Rect, ViewportId};
 
-use super::render::EguiFrame;
-use super::{MonitorGeometry, PixelRect};
+use crate::geometry::{MonitorGeometry, PixelRect};
 use fade::Fade;
+pub use frame::EguiFrame;
 use hud::ToolbarAction;
 use selection::SelectionState;
 
@@ -31,7 +32,7 @@ pub enum UiAction {
 pub struct UiEffects {
     pub action: Option<UiAction>,
     pub redraw: bool,
-    pub reset_cursor: bool,
+    pub cursor: Option<CursorIcon>,
 }
 
 struct PassOutput {
@@ -49,6 +50,7 @@ pub struct OverlayUi {
     fade: Fade,
     selection: SelectionState,
     bounds: Rect,
+    redraw_pending: bool,
 }
 
 impl OverlayUi {
@@ -64,15 +66,23 @@ impl OverlayUi {
             fade: Fade::Idle,
             selection: SelectionState::default(),
             bounds: Rect::NOTHING,
+            redraw_pending: false,
         }
     }
 
     pub fn start_fade_in(&mut self) {
         self.fade = Fade::start_in(Instant::now());
+        self.redraw_pending = true;
     }
 
     /// Handle shortcuts and right-clicks immediately. Drag updates run in the next egui pass.
     pub fn handle_input(&mut self, event: Event) -> UiEffects {
+        let mut effects = self.process_input(event);
+        self.dedup_redraw(&mut effects);
+        effects
+    }
+
+    fn process_input(&mut self, event: Event) -> UiEffects {
         let mut effects = UiEffects::default();
 
         if self.fade.is_closing() {
@@ -124,7 +134,15 @@ impl OverlayUi {
         (out.frame, out.cursor)
     }
 
-    pub fn render(&mut self) -> (Option<(EguiFrame, CursorIcon)>, UiEffects) {
+    pub fn render(&mut self) -> (Option<EguiFrame>, UiEffects) {
+        // Clear before rendering so animations can schedule the next frame.
+        self.redraw_pending = false;
+        let (frame, mut effects) = self.render_pass();
+        self.dedup_redraw(&mut effects);
+        (frame, effects)
+    }
+
+    fn render_pass(&mut self) -> (Option<EguiFrame>, UiEffects) {
         let mut effects = UiEffects::default();
         let dim_opacity = self.fade.sample(Instant::now());
 
@@ -134,8 +152,9 @@ impl OverlayUi {
                 return (None, effects);
             }
             let out = self.run_pass(dim_opacity, false);
+            effects.cursor = Some(out.cursor);
             effects.redraw = true;
-            return (Some((out.frame, out.cursor)), effects);
+            return (Some(out.frame), effects);
         }
 
         let mut out = self.run_pass(dim_opacity, true);
@@ -153,10 +172,23 @@ impl OverlayUi {
             return (None, effects);
         }
 
+        if effects.cursor.is_none() {
+            effects.cursor = Some(out.cursor);
+        }
         if self.fade.is_animating() || out.repaint {
             effects.redraw = true;
         }
-        (Some((out.frame, out.cursor)), effects)
+        (Some(out.frame), effects)
+    }
+
+    fn dedup_redraw(&mut self, effects: &mut UiEffects) {
+        if effects.redraw {
+            if self.redraw_pending {
+                effects.redraw = false;
+            } else {
+                self.redraw_pending = true;
+            }
+        }
     }
 
     fn run_pass(&mut self, dim_opacity: f32, active: bool) -> PassOutput {
@@ -216,7 +248,7 @@ impl OverlayUi {
             return;
         }
         self.selection = SelectionState::default();
-        effects.reset_cursor = true;
+        effects.cursor = Some(CursorIcon::Default);
         effects.redraw = true;
     }
 

@@ -13,10 +13,8 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLSamplerState, MTLScissorRect, MTLTexture,
 };
 
-use super::{EguiFrame, color32_as_bytes};
-use crate::capture::render::metal::{
-    build_pipeline, create_rgba_texture, create_sampler, upload_region,
-};
+use super::{build_pipeline, create_rgba_texture, create_sampler, upload_region};
+use crate::ui::frame::{EguiFrame, color32_as_bytes};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30,14 +28,14 @@ struct EguiTexture {
 }
 
 /// Owns the pipeline and the textures referenced by egui meshes.
-pub struct EguiPipeline {
+pub(super) struct EguiPipeline {
     state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     samplers: HashMap<TextureOptions, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     textures: HashMap<TextureId, EguiTexture>,
 }
 
 impl EguiPipeline {
-    pub fn new(
+    pub(super) fn new(
         device: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,
     ) -> Result<Self> {
@@ -48,7 +46,7 @@ impl EguiPipeline {
         })
     }
 
-    pub fn update_textures(
+    pub(super) fn update_textures(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         delta: &mut TexturesDelta,
@@ -78,7 +76,7 @@ impl EguiPipeline {
         Ok(())
     }
 
-    pub fn draw(
+    pub(super) fn draw(
         &self,
         device: &ProtocolObject<dyn MTLDevice>,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -140,7 +138,7 @@ impl EguiPipeline {
         Ok(())
     }
 
-    pub fn free_textures(&mut self, delta: &mut TexturesDelta) {
+    pub(super) fn free_textures(&mut self, delta: &mut TexturesDelta) {
         for id in delta.free.drain() {
             self.textures.remove(&id);
         }
