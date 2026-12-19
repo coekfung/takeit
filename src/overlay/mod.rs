@@ -4,43 +4,26 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use std::sync::Arc;
-
 use anyhow::Result;
-use egui::{ClippedPrimitive, CursorIcon, PointerButton, Rect, TexturesDelta};
+use egui::{ClippedPrimitive, CursorIcon, Event, Key, Modifiers, Rect, TexturesDelta};
 
+use crate::AppEvent;
 use crate::capture::CapturedMonitor;
+use crate::platform::AppProxy;
 
 #[cfg(target_os = "macos")]
 pub use macos::MacOverlay as NativeOverlay;
 #[cfg(target_os = "windows")]
 pub use windows::WinOverlay as NativeOverlay;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayKey {
-    Escape,
-    Enter,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum OverlayEvent {
-    PointerMoved {
-        x: f32,
-        y: f32,
-    },
-    PointerButton {
-        x: f32,
-        y: f32,
-        button: PointerButton,
-        pressed: bool,
-    },
-    PointerLeft,
-    KeyDown {
-        key: OverlayKey,
-    },
-    Focused(bool),
-    CloseRequested,
-    RedrawRequested,
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
 }
 
 pub struct OverlayFrame {
@@ -54,10 +37,7 @@ pub struct OverlayFrame {
 pub trait OverlayBackend: Sized {
     type Resources: Default;
 
-    fn new(
-        resources: &mut Self::Resources,
-        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
-    ) -> Result<Self>;
+    fn new(resources: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self>;
     fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()>;
 
     fn present(&self);

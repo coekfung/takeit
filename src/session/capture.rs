@@ -1,12 +1,12 @@
-use std::sync::{Arc, mpsc::Receiver};
+use std::sync::mpsc::Receiver;
 
 use anyhow::{Context, Result};
-use egui::CursorIcon;
+use egui::{CursorIcon, Event};
 use tracing::{error, trace};
 
 use crate::capture::{CapturedMonitor, MonitorGeometry, PixelRect};
 use crate::export::{self, CroppedImage};
-use crate::overlay::{OverlayBackend, OverlayEvent};
+use crate::overlay::OverlayBackend;
 use crate::ui::{CompleteKind, OverlayUi, UiAction, UiEffects};
 
 pub enum CaptureOutcome {
@@ -28,12 +28,8 @@ pub struct CaptureSession<B: OverlayBackend> {
 }
 
 impl<B: OverlayBackend> CaptureSession<B> {
-    pub fn open(
-        captured: Receiver<Result<CapturedMonitor>>,
-        resources: &mut B::Resources,
-        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
-    ) -> Result<Self> {
-        let mut backend = B::new(resources, on_event)?;
+    /// Render the undimmed screenshot before showing the window to avoid a blank first frame.
+    pub fn open(captured: Receiver<Result<CapturedMonitor>>, mut backend: B) -> Result<Self> {
         let monitor = captured
             .recv()
             .context("capture thread exited without producing a monitor")?
@@ -58,15 +54,13 @@ impl<B: OverlayBackend> CaptureSession<B> {
         Ok(session)
     }
 
-    pub fn handle_event(&mut self, event: OverlayEvent) -> Option<CaptureOutcome> {
-        if matches!(event, OverlayEvent::RedrawRequested) {
-            return self.render();
-        }
-        let effects = self.ui.handle_event(event);
+    pub fn handle_input(&mut self, event: Event) -> Option<CaptureOutcome> {
+        let effects = self.ui.handle_input(event);
         self.apply_effects(effects)
     }
 
-    fn render(&mut self) -> Option<CaptureOutcome> {
+    pub fn render(&mut self) -> Option<CaptureOutcome> {
+        // Clear the flag before rendering so animations can request another frame.
         self.redraw_pending = false;
         let (rendered, effects) = self.ui.render();
         if let Some((frame, cursor)) = rendered {

@@ -10,10 +10,12 @@ use tracing::trace;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 
+use crate::AppEvent;
 use crate::capture::{CapturedMonitor, MonitorGeometry};
 use crate::overlay::windows::d3d11::{D3d11Renderer, D3d11Target};
 use crate::overlay::windows::window::WinWindow;
-use crate::overlay::{OverlayBackend, OverlayEvent, OverlayFrame};
+use crate::overlay::{OverlayBackend, OverlayFrame};
+use crate::platform::AppProxy;
 
 struct VsyncState {
     armed: bool,
@@ -25,7 +27,7 @@ struct VsyncPacer {
 }
 
 impl VsyncPacer {
-    fn new(output: Option<IDXGIOutput>, on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>) -> Self {
+    fn new(output: Option<IDXGIOutput>, proxy: AppProxy<AppEvent>) -> Self {
         let state = Arc::new((
             Mutex::new(VsyncState {
                 armed: false,
@@ -60,7 +62,7 @@ impl VsyncPacer {
                     }
                     st.armed = false;
                 }
-                on_event(OverlayEvent::RedrawRequested);
+                proxy.send(AppEvent::OverlayRedrawRequested);
             }
         });
         Self { state }
@@ -93,7 +95,7 @@ struct WinSurface {
 }
 
 pub struct WinOverlay {
-    on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
+    proxy: AppProxy<AppEvent>,
     surface: Option<WinSurface>,
     // Drop the surface target before the renderer commits its removal.
     renderer: D3d11Renderer,
@@ -110,12 +112,9 @@ impl Drop for WinOverlay {
 impl OverlayBackend for WinOverlay {
     type Resources = d3d11::DeviceCache;
 
-    fn new(
-        resources: &mut Self::Resources,
-        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
-    ) -> Result<Self> {
+    fn new(resources: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
         Ok(Self {
-            on_event,
+            proxy,
             surface: None,
             renderer: D3d11Renderer::new(resources)?,
         })
@@ -123,7 +122,7 @@ impl OverlayBackend for WinOverlay {
 
     fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
         let geom = monitor.geometry;
-        let window = WinWindow::new(geom, Arc::clone(&self.on_event))?;
+        let window = WinWindow::new(geom, self.proxy.clone())?;
         let target = self.renderer.create_target(
             window.hwnd(),
             geom.pixel_width,
@@ -131,7 +130,7 @@ impl OverlayBackend for WinOverlay {
             &monitor.rgba,
         )?;
         let output = self.renderer.find_output(geom);
-        let pacer = VsyncPacer::new(output, Arc::clone(&self.on_event));
+        let pacer = VsyncPacer::new(output, self.proxy.clone());
         self.surface = Some(WinSurface {
             geometry: geom,
             pacer,

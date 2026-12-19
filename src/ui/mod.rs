@@ -4,10 +4,10 @@ mod selection;
 
 use std::time::Instant;
 
-use egui::{CursorIcon, PointerButton, Pos2, Rect, ViewportId, pos2, vec2};
+use egui::{CursorIcon, Event, Key, PointerButton, Pos2, Rect, ViewportId, vec2};
 
 use crate::capture::{MonitorGeometry, PixelRect};
-use crate::overlay::{OverlayEvent, OverlayFrame, OverlayKey};
+use crate::overlay::OverlayFrame;
 use crate::ui::fade::Fade;
 use crate::ui::hud::ToolbarAction;
 use crate::ui::selection::SelectionState;
@@ -45,7 +45,6 @@ pub struct OverlayUi {
     egui_ctx: egui::Context,
     geometry: MonitorGeometry,
     raw_input: egui::RawInput,
-    focused: bool,
     started: Instant,
     fade: Fade,
     selection: SelectionState,
@@ -57,8 +56,10 @@ impl OverlayUi {
         Self {
             egui_ctx: egui::Context::default(),
             geometry,
-            raw_input: egui::RawInput::default(),
-            focused: false,
+            raw_input: egui::RawInput {
+                focused: false,
+                ..Default::default()
+            },
             started: Instant::now(),
             fade: Fade::Idle,
             selection: SelectionState::default(),
@@ -70,28 +71,28 @@ impl OverlayUi {
         self.fade = Fade::start_in(Instant::now());
     }
 
-    pub fn handle_event(&mut self, event: OverlayEvent) -> UiEffects {
+    /// Handle shortcuts and right-clicks immediately. Drag updates run in the next egui pass.
+    pub fn handle_input(&mut self, event: Event) -> UiEffects {
         let mut effects = UiEffects::default();
 
         if self.fade.is_closing() {
-            if matches!(event, OverlayEvent::CloseRequested) {
-                effects.action = Some(UiAction::Cancel);
-            }
             return effects;
         }
 
         match event {
-            OverlayEvent::CloseRequested => {
-                effects.action = Some(UiAction::Cancel);
-            }
-            OverlayEvent::KeyDown { key } => match key {
-                OverlayKey::Escape => self.begin_cancel(&mut effects),
-                OverlayKey::Enter if self.selection.has_completed_selection() => {
-                    effects.action = Some(self.complete(CompleteKind::Copy));
+            Event::Key {
+                key, pressed: true, ..
+            } => {
+                match key {
+                    Key::Escape => self.begin_cancel(&mut effects),
+                    Key::Enter if self.selection.has_completed_selection() => {
+                        effects.action = Some(self.complete(CompleteKind::Copy));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            OverlayEvent::PointerButton {
+                return effects;
+            }
+            Event::PointerButton {
                 button: PointerButton::Secondary,
                 pressed: true,
                 ..
@@ -102,45 +103,19 @@ impl OverlayUi {
                 } else {
                     self.begin_cancel(&mut effects);
                 }
+                return effects;
             }
-            OverlayEvent::PointerButton {
-                x,
-                y,
-                button,
-                pressed,
-            } => {
-                let pos = pos2(x, y);
-                self.raw_input.events.push(egui::Event::PointerMoved(pos));
-                self.raw_input.events.push(egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                });
-                effects.redraw = true;
+            Event::PointerGone if self.selection.is_dragging() => return effects,
+            Event::PointerButton { pos, .. } => {
+                // A click can arrive before the first mouse move.
+                self.raw_input.events.push(Event::PointerMoved(pos));
             }
-            OverlayEvent::PointerMoved { x, y } => {
-                self.raw_input
-                    .events
-                    .push(egui::Event::PointerMoved(pos2(x, y)));
-                effects.redraw = true;
-            }
-            OverlayEvent::PointerLeft => {
-                if !self.selection.is_dragging() {
-                    self.raw_input.events.push(egui::Event::PointerGone);
-                    effects.redraw = true;
-                }
-            }
-            OverlayEvent::Focused(focused) => {
-                self.focused = focused;
-                self.raw_input
-                    .events
-                    .push(egui::Event::WindowFocused(focused));
-                effects.redraw = true;
-            }
-            OverlayEvent::RedrawRequested => {}
+            Event::WindowFocused(focused) => self.raw_input.focused = focused,
+            _ => {}
         }
 
+        self.raw_input.events.push(event);
+        effects.redraw = true;
         effects
     }
 
@@ -226,7 +201,6 @@ impl OverlayUi {
         raw_input.time = Some(self.started.elapsed().as_secs_f64());
         raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, logical_h)));
         raw_input.viewport_id = ViewportId::ROOT;
-        raw_input.focused = self.focused;
         raw_input
             .viewports
             .entry(ViewportId::ROOT)

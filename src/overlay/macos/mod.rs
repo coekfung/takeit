@@ -1,8 +1,6 @@
 mod metal;
 mod window;
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
 use egui::CursorIcon;
 use objc2::rc::Retained;
@@ -12,47 +10,43 @@ use objc2_foundation::MainThreadMarker;
 use objc2_metal::MTLTexture;
 use tracing::trace;
 
+use crate::AppEvent;
 use crate::capture::{CapturedMonitor, MonitorGeometry};
 use crate::overlay::macos::metal::MetalRenderer;
-use crate::overlay::macos::window::MacWindow;
-use crate::overlay::{OverlayBackend, OverlayEvent, OverlayFrame};
+use crate::overlay::macos::window::OverlayWindow;
+use crate::overlay::{OverlayBackend, OverlayFrame};
+use crate::platform::AppProxy;
 
 struct MacSurface {
     geometry: MonitorGeometry,
-    window: MacWindow,
+    window: Retained<OverlayWindow>,
     screenshot: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+impl Drop for MacSurface {
+    fn drop(&mut self) {
+        self.window.close_overlay();
+    }
 }
 
 pub struct MacOverlay {
     mtm: MainThreadMarker,
     renderer: MetalRenderer,
-    on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
+    proxy: AppProxy<AppEvent>,
     surface: Option<MacSurface>,
-}
-
-impl Drop for MacOverlay {
-    fn drop(&mut self) {
-        if let Some(surface) = &self.surface {
-            surface.window.close();
-        }
-        NSApplication::sharedApplication(self.mtm).hide(None);
-    }
 }
 
 impl OverlayBackend for MacOverlay {
     type Resources = ();
 
-    fn new(
-        _: &mut Self::Resources,
-        on_event: Arc<dyn Fn(OverlayEvent) + Send + Sync>,
-    ) -> Result<Self> {
+    fn new(_: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
         let renderer = MetalRenderer::new()?;
         trace!("Metal renderer initialized");
         Ok(Self {
             mtm,
             renderer,
-            on_event,
+            proxy,
             surface: None,
         })
     }
@@ -63,12 +57,8 @@ impl OverlayBackend for MacOverlay {
             self.renderer
                 .upload_screenshot(geom.pixel_width, geom.pixel_height, &monitor.rgba)?;
         trace!(id = geom.id, "screenshot uploaded");
-        let window = MacWindow::new(
-            self.mtm,
-            geom,
-            self.renderer.device(),
-            Arc::clone(&self.on_event),
-        )?;
+        let window =
+            OverlayWindow::new(self.mtm, geom, self.renderer.device(), self.proxy.clone())?;
         self.surface = Some(MacSurface {
             geometry: geom,
             window,
@@ -82,26 +72,21 @@ impl OverlayBackend for MacOverlay {
         let Some(surface) = &self.surface else {
             return;
         };
-        let app = NSApplication::sharedApplication(self.mtm);
-        app.unhideWithoutActivation();
-        // Cooperative `NSApplication::activate` can be ignored when stealing focus from another
-        // app via a global hotkey.
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-
-        surface.window.window.orderFrontRegardless();
-        surface.window.focus();
+        // Closing a focused pin may have hidden the app.
+        NSApplication::sharedApplication(self.mtm).unhideWithoutActivation();
+        surface.window.orderFrontRegardless();
+        surface.window.makeKeyAndOrderFront(None);
     }
 
     fn request_redraw(&self) {
         if let Some(surface) = &self.surface {
-            surface.window.view.request_redraw();
+            surface.window.view().request_redraw();
         }
     }
 
     fn set_cursor(&mut self, cursor: CursorIcon) {
         if let Some(surface) = &self.surface {
-            surface.window.view.set_cursor(cursor);
+            surface.window.view().set_cursor(cursor);
         }
     }
 
@@ -111,7 +96,7 @@ impl OverlayBackend for MacOverlay {
             return Ok(());
         };
         self.renderer.render(
-            &surface.window.layer,
+            surface.window.layer(),
             &surface.screenshot,
             surface.geometry,
             frame,

@@ -27,7 +27,7 @@ use tracing::{error, info};
 
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{NativeOverlay, OverlayBackend, OverlayEvent};
+use crate::overlay::{NativeOverlay, OverlayBackend};
 use crate::pin::{Pin, PinEvent};
 use crate::platform::{AppHandler, AppProxy, LoopControl};
 use crate::session::{CaptureOutcome, CaptureSession};
@@ -37,7 +37,9 @@ use crate::tray::{Tray, TrayAction};
 enum AppEvent {
     Hotkey(HotkeyAction),
     Tray(TrayAction),
-    Overlay(OverlayEvent),
+    OverlayInput(egui::Event),
+    OverlayRedrawRequested,
+    OverlayCloseRequested,
     Pin(u64, PinEvent),
 }
 
@@ -85,15 +87,26 @@ impl App {
 
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || capture::capture_current(tx));
-        let event_proxy = proxy.clone();
-        let session = CaptureSession::<NativeOverlay>::open(
-            rx,
-            &mut self.overlay_resources,
-            Arc::new(move |event| event_proxy.send(AppEvent::Overlay(event))),
-        )
-        .context("failed to open overlay")?;
+        // Initialize the renderer while the capture thread reads the screen.
+        let backend = NativeOverlay::new(&mut self.overlay_resources, proxy.clone())
+            .context("failed to initialize overlay")?;
+        let session = CaptureSession::open(rx, backend).context("failed to open overlay")?;
         self.session = Some(session);
         Ok(())
+    }
+
+    /// Both input and redraws can finish a capture. Drop the overlay before export or pinning.
+    fn update_capture(
+        &mut self,
+        proxy: &AppProxy<AppEvent>,
+        update: impl FnOnce(&mut CaptureSession<NativeOverlay>) -> Option<CaptureOutcome>,
+    ) {
+        if let Some(outcome) = self.session.as_mut().and_then(update) {
+            self.session = None;
+            if let Err(err) = self.finish_capture(proxy, outcome) {
+                error!("{err:#}");
+            }
+        }
     }
 
     fn finish_capture(
@@ -260,17 +273,13 @@ impl AppHandler<AppEvent> for App {
             }
             AppEvent::Tray(TrayAction::Restart) => self.exit(control, ExitAction::Restart),
             AppEvent::Tray(TrayAction::Quit) => self.exit(control, ExitAction::Quit),
-            AppEvent::Overlay(overlay_event) => {
-                let Some(session) = self.session.as_mut() else {
-                    return;
-                };
-                if let Some(outcome) = session.handle_event(overlay_event) {
-                    self.session = None;
-                    if let Err(err) = self.finish_capture(proxy, outcome) {
-                        error!("{err:#}");
-                    }
-                }
+            AppEvent::OverlayInput(input) => {
+                self.update_capture(proxy, |session| session.handle_input(input));
             }
+            AppEvent::OverlayRedrawRequested => {
+                self.update_capture(proxy, CaptureSession::render);
+            }
+            AppEvent::OverlayCloseRequested => self.session = None,
             AppEvent::Pin(id, event) => {
                 if let Err(err) = self.handle_pin_event(id, event) {
                     error!("{err:#}");

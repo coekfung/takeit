@@ -1,10 +1,9 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use egui::{CursorIcon, PointerButton};
+use egui::{CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
@@ -28,14 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::AppEvent::{self, OverlayInput};
 use crate::capture::MonitorGeometry;
-use crate::overlay::{OverlayEvent, OverlayKey};
-
-type EventCallback = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
+use crate::overlay::key_down;
+use crate::platform::AppProxy;
 
 struct WindowState {
     scale_factor: f32,
-    on_event: EventCallback,
+    proxy: AppProxy<AppEvent>,
     tracking_mouse: AtomicBool,
     cursor: HCURSOR,
 }
@@ -46,7 +45,7 @@ pub(super) struct WinWindow {
 }
 
 impl WinWindow {
-    pub(super) fn new(geometry: MonitorGeometry, on_event: EventCallback) -> Result<Self> {
+    pub(super) fn new(geometry: MonitorGeometry, proxy: AppProxy<AppEvent>) -> Result<Self> {
         let class_name = to_wide(OsStr::new("TakeItOverlayWindow"));
         let title = to_wide(OsStr::new("TakeIt"));
         let hinstance =
@@ -82,7 +81,7 @@ impl WinWindow {
         let cursor = load_cursor(CursorIcon::Crosshair);
         let state = Box::into_raw(Box::new(WindowState {
             scale_factor: geometry.scale_factor.max(1.0),
-            on_event,
+            proxy,
             tracking_mouse: AtomicBool::new(false),
             cursor,
         }));
@@ -166,7 +165,7 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_CLOSE => {
-            (state.on_event)(OverlayEvent::CloseRequested);
+            state.proxy.send(AppEvent::OverlayCloseRequested);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -182,12 +181,10 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_SETFOCUS => {
-            (state.on_event)(OverlayEvent::Focused(true));
-            LRESULT(0)
-        }
-        WM_KILLFOCUS => {
-            (state.on_event)(OverlayEvent::Focused(false));
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            state
+                .proxy
+                .send(OverlayInput(Event::WindowFocused(msg == WM_SETFOCUS)));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -202,13 +199,13 @@ unsafe extern "system" fn wnd_proc(
                     let _ = TrackMouseEvent(&mut tme);
                 }
             }
-            let (x, y) = unpack_pos(lparam, state.scale_factor);
-            (state.on_event)(OverlayEvent::PointerMoved { x, y });
+            let pos = unpack_pos(lparam, state.scale_factor);
+            state.proxy.send(OverlayInput(Event::PointerMoved(pos)));
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.store(false, Ordering::Release);
-            (state.on_event)(OverlayEvent::PointerLeft);
+            state.proxy.send(OverlayInput(Event::PointerGone));
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
@@ -235,15 +232,13 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let key = if vk == VK_ESCAPE.0 {
-                Some(OverlayKey::Escape)
+                Key::Escape
             } else if vk == VK_RETURN.0 {
-                Some(OverlayKey::Enter)
+                Key::Enter
             } else {
-                None
+                return LRESULT(0);
             };
-            if let Some(key) = key {
-                (state.on_event)(OverlayEvent::KeyDown { key });
-            }
+            state.proxy.send(OverlayInput(key_down(key)));
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -251,19 +246,19 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn emit_button(state: &WindowState, lparam: LPARAM, button: PointerButton, pressed: bool) {
-    let (x, y) = unpack_pos(lparam, state.scale_factor);
-    (state.on_event)(OverlayEvent::PointerButton {
-        x,
-        y,
+    state.proxy.send(OverlayInput(Event::PointerButton {
+        pos: unpack_pos(lparam, state.scale_factor),
         button,
         pressed,
-    });
+        modifiers: Modifiers::NONE,
+    }));
 }
 
-fn unpack_pos(lparam: LPARAM, scale_factor: f32) -> (f32, f32) {
+/// Convert signed client pixels to egui points. Drags can extend past the window edges.
+fn unpack_pos(lparam: LPARAM, scale_factor: f32) -> Pos2 {
     let raw_x = (lparam.0 & 0xFFFF) as i16 as f32;
     let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-    (raw_x / scale_factor, raw_y / scale_factor)
+    pos2(raw_x / scale_factor, raw_y / scale_factor)
 }
 
 fn load_cursor(icon: CursorIcon) -> HCURSOR {
