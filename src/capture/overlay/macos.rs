@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSCursor, NSCursorFrameResizeDirections,
+    NSApplication, NSBackingStoreType, NSColor, NSCursor, NSCursorFrameResizeDirections,
     NSCursorFrameResizePosition, NSEvent, NSPanel, NSResponder, NSScreen, NSScreenSaverWindowLevel,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -17,18 +17,94 @@ use objc2_foundation::{
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
+use tracing::trace;
 
+use super::{OverlayBackend, key_down};
 use crate::AppEvent::{self, OverlayInput};
-use crate::capture::MonitorGeometry;
-use crate::overlay::key_down;
+use crate::capture::render::{EguiFrame, MetalRenderer};
+use crate::capture::{CapturedMonitor, MonitorGeometry};
 use crate::platform::AppProxy;
 
 const KEYCODE_RETURN: u16 = 36;
 const KEYCODE_ESCAPE: u16 = 53;
 const KEYCODE_KP_ENTER: u16 = 76;
 
+pub struct MacOverlay {
+    mtm: MainThreadMarker,
+    renderer: MetalRenderer,
+    proxy: AppProxy<AppEvent>,
+    window: Option<Retained<OverlayWindow>>,
+}
+
+impl Drop for MacOverlay {
+    fn drop(&mut self) {
+        if let Some(window) = &self.window {
+            window.close_overlay();
+        }
+    }
+}
+
+impl OverlayBackend for MacOverlay {
+    type Resources = ();
+
+    fn new(_: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
+        let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
+        let renderer = MetalRenderer::new()?;
+        trace!("Metal renderer initialized");
+        Ok(Self {
+            mtm,
+            renderer,
+            proxy,
+            window: None,
+        })
+    }
+
+    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
+        let geom = monitor.geometry;
+        self.renderer.upload_screenshot(monitor)?;
+        trace!(id = geom.id, "screenshot uploaded");
+        let window =
+            OverlayWindow::new(self.mtm, geom, self.renderer.device(), self.proxy.clone())?;
+        if let Some(previous) = self.window.replace(window) {
+            previous.close_overlay();
+        }
+        trace!(id = geom.id, "macOS overlay surface attached");
+        Ok(())
+    }
+
+    fn present(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        // Closing a focused pin may have hidden the app.
+        NSApplication::sharedApplication(self.mtm).unhideWithoutActivation();
+        window.orderFrontRegardless();
+        window.makeKeyAndOrderFront(None);
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.view().request_redraw();
+        }
+    }
+
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        if let Some(window) = &self.window {
+            window.view().set_cursor(cursor);
+        }
+    }
+
+    fn render(&mut self, mut frame: EguiFrame) -> Result<()> {
+        let Some(window) = &self.window else {
+            frame.textures_delta.clear();
+            return Ok(());
+        };
+        self.renderer.render(window.layer(), frame)
+    }
+}
+
 /// The event proxy and typed content view retained by each overlay window.
-pub(super) struct WindowIvars {
+struct WindowIvars {
     proxy: AppProxy<AppEvent>,
     view: Retained<OverlayView>,
 }
@@ -38,7 +114,7 @@ define_class!(
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
-    pub(super) struct OverlayWindow;
+    struct OverlayWindow;
 
     impl OverlayWindow {
         #[unsafe(method(canBecomeKeyWindow))]
@@ -70,7 +146,7 @@ define_class!(
 );
 
 /// The view's Metal layer, input state, and display link.
-pub(super) struct ViewIvars {
+struct ViewIvars {
     proxy: AppProxy<AppEvent>,
     layer: Retained<CAMetalLayer>,
     cursor_icon: Cell<CursorIcon>,
@@ -84,7 +160,7 @@ define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ViewIvars]
-    pub(super) struct OverlayView;
+    struct OverlayView;
 
     impl OverlayView {
         #[unsafe(method(isFlipped))]
@@ -133,17 +209,9 @@ define_class!(
             *self.ivars().tracking_area.borrow_mut() = Some(area);
         }
 
-        #[unsafe(method(resetCursorRects))]
-        fn reset_cursor_rects(&self) {
-            let cursor = self.ivars().cursor.borrow();
-            self.addCursorRect_cursor(self.bounds(), &cursor);
-        }
-
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, _event: &NSEvent) {
-            // A nonactivating panel can become key before it owns the cursor.
-            // Let AppKit request the initial cursor here.
-            self.ivars().cursor.borrow().set();
+            self.apply_cursor();
         }
 
         #[unsafe(method(onDisplayLink:))]
@@ -254,7 +322,7 @@ impl OverlayView {
         *self.ivars().display_link.borrow_mut() = Some(link);
     }
 
-    pub(super) fn request_redraw(&self) {
+    fn request_redraw(&self) {
         if let Some(link) = self.ivars().display_link.borrow().as_ref() {
             link.setPaused(false);
         }
@@ -291,23 +359,36 @@ impl OverlayView {
         });
     }
 
-    pub(super) fn set_cursor(&self, icon: CursorIcon) {
-        if self.ivars().cursor_icon.get() == icon {
+    fn set_cursor(&self, icon: CursorIcon) {
+        if self.ivars().cursor_icon.replace(icon) != icon {
+            *self.ivars().cursor.borrow_mut() = cursor_for_icon(icon);
+        }
+        self.apply_cursor();
+    }
+
+    fn apply_cursor(&self) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        if !window.isKeyWindow() {
             return;
         }
-        self.ivars().cursor_icon.set(icon);
-        *self.ivars().cursor.borrow_mut() = cursor_for_icon(icon);
-        if let Some(window) = self.window() {
-            window.invalidateCursorRectsForView(self);
-            if window.isKeyWindow() {
-                self.ivars().cursor.borrow().set();
-            }
+
+        // A nonactivating panel can become key before it is the mouse target.
+        // Setting the cursor too early can leave AppKit and the visible cursor out of sync.
+        let target = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+            NSEvent::mouseLocation(),
+            0,
+            self.mtm(),
+        );
+        if target == window.windowNumber() {
+            self.ivars().cursor.borrow().set();
         }
     }
 }
 
 impl OverlayWindow {
-    pub(super) fn new(
+    fn new(
         mtm: MainThreadMarker,
         geometry: MonitorGeometry,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -354,17 +435,17 @@ impl OverlayWindow {
     }
 
     /// Borrow the typed view without downcasting AppKit's contentView.
-    pub(super) fn view(&self) -> &OverlayView {
+    fn view(&self) -> &OverlayView {
         &self.ivars().view
     }
 
     /// Borrow the Metal layer without calling NSView's layer getter on every frame.
-    pub(super) fn layer(&self) -> &CAMetalLayer {
+    fn layer(&self) -> &CAMetalLayer {
         &self.view().ivars().layer
     }
 
     /// Stop the display link even if AppKit still retains the panel.
-    pub(super) fn close_overlay(&self) {
+    fn close_overlay(&self) {
         self.view().stop_display_link();
         self.orderOut(None);
         self.close();

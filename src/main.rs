@@ -5,12 +5,9 @@ mod config;
 mod export;
 mod hotkey;
 mod logging;
-mod overlay;
 mod pin;
 mod platform;
-mod session;
 mod tray;
-mod ui;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -25,12 +22,11 @@ use anyhow::{Context, Error, Result};
 use rust_i18n::t;
 use tracing::{error, info};
 
+use crate::capture::{CaptureOutcome, CaptureSession, NativeOverlay, OverlayBackend};
 use crate::config::{Config, Language, LogLevel};
 use crate::hotkey::{HotkeyAction, Hotkeys};
-use crate::overlay::{NativeOverlay, OverlayBackend};
 use crate::pin::{Pin, PinEvent};
 use crate::platform::{AppHandler, AppProxy, LoopControl};
-use crate::session::{CaptureOutcome, CaptureSession};
 use crate::tray::{Tray, TrayAction};
 
 #[derive(Debug)]

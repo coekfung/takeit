@@ -1,10 +1,11 @@
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Margin, Order,
+    Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Margin, Mesh, Order,
     PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use super::selection::{Handle, SelectionState};
 
+const MAX_DIM_ALPHA: f32 = 96.0;
 const ACCENT: Color32 = Color32::from_rgb(3, 105, 161);
 const BORDER_WIDTH: f32 = 1.5;
 const HANDLE_RADIUS: f32 = 3.5;
@@ -31,12 +32,14 @@ pub enum ToolbarAction {
 pub fn draw_hud(
     ui: &mut Ui,
     pixel_size: (u32, u32),
+    dim_opacity: f32,
     selection: Option<&mut SelectionState>,
 ) -> Option<ToolbarAction> {
     let bounds = ui.max_rect();
     let painter = ui.painter();
 
     let Some(selection) = selection else {
+        draw_dim_mask(painter, bounds, None, dim_opacity);
         ui.ctx().set_cursor_icon(CursorIcon::Default);
         return None;
     };
@@ -74,17 +77,33 @@ pub fn draw_hud(
     });
     ui.ctx().set_cursor_icon(selection.cursor_for(hover_pos));
 
-    if let Some(sel_rect) = selection.rect() {
-        draw_selection_chrome(painter, sel_rect);
-        if let Some(px) = selection.pixel_rect(bounds, pixel_size.0, pixel_size.1) {
-            draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
-        }
-        if !selection.is_dragging() {
-            return show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds);
-        }
+    let rect = selection.rect();
+    draw_dim_mask(painter, bounds, rect, dim_opacity);
+    let sel_rect = rect?;
+    draw_selection_chrome(painter, sel_rect);
+    if let Some(px) = selection.pixel_rect(bounds, pixel_size.0, pixel_size.1) {
+        draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
+    }
+    if !selection.is_dragging() {
+        return show_toolbar(ui.ctx(), toolbar_id, sel_rect, bounds);
     }
 
     None
+}
+
+fn draw_dim_mask(painter: &egui::Painter, bounds: Rect, selection: Option<Rect>, opacity: f32) {
+    let alpha = (opacity * MAX_DIM_ALPHA).round() as u8;
+    if alpha == 0 {
+        return;
+    }
+
+    // Unfeathered quads avoid seams where the translucent rectangles meet.
+    let color = Color32::from_black_alpha(alpha);
+    let mut mesh = Mesh::default();
+    for rect in bounds.subtract(selection.as_slice()) {
+        mesh.add_colored_rect(rect, color);
+    }
+    painter.add(mesh);
 }
 
 fn show_toolbar(ctx: &egui::Context, id: Id, sel: Rect, bounds: Rect) -> Option<ToolbarAction> {
@@ -337,7 +356,7 @@ mod tests {
         let mut state = SelectionState::default();
         egui::Context::default()
             .run_ui(input, |ui| {
-                draw_hud(ui, (800, 600), Some(&mut state));
+                draw_hud(ui, (800, 600), 1.0, Some(&mut state));
             })
             .drop_without_applying_deltas();
 

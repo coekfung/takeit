@@ -1,14 +1,18 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use anyhow::{Context, Result};
 use egui::{CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, pos2};
+use tracing::trace;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
     DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -27,10 +31,159 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use super::{OverlayBackend, key_down};
 use crate::AppEvent::{self, OverlayInput};
-use crate::capture::MonitorGeometry;
-use crate::overlay::key_down;
+use crate::capture::render::{D3d11Renderer, D3d11Target, DeviceCache, EguiFrame};
+use crate::capture::{CapturedMonitor, MonitorGeometry};
 use crate::platform::AppProxy;
+
+struct WinSurface {
+    pacer: VsyncPacer,
+    target: D3d11Target,
+    window: WinWindow,
+}
+
+pub struct WinOverlay {
+    proxy: AppProxy<AppEvent>,
+    surface: Option<WinSurface>,
+    // Drop the surface target before the renderer commits its removal.
+    renderer: D3d11Renderer,
+}
+
+impl Drop for WinOverlay {
+    fn drop(&mut self) {
+        if let Some(surface) = &self.surface {
+            surface.window.set_visible(false);
+        }
+    }
+}
+
+impl OverlayBackend for WinOverlay {
+    type Resources = DeviceCache;
+
+    fn new(resources: &mut Self::Resources, proxy: AppProxy<AppEvent>) -> Result<Self> {
+        Ok(Self {
+            proxy,
+            surface: None,
+            renderer: D3d11Renderer::new(resources)?,
+        })
+    }
+
+    fn attach(&mut self, monitor: &CapturedMonitor) -> Result<()> {
+        let geom = monitor.geometry;
+        let window = WinWindow::new(geom, self.proxy.clone())?;
+        let target =
+            self.renderer
+                .create_target(window.hwnd, geom.pixel_width, geom.pixel_height)?;
+        self.renderer.upload_screenshot(monitor)?;
+        let output = self.renderer.find_output(geom);
+        let pacer = VsyncPacer::new(output, self.proxy.clone());
+        self.surface = Some(WinSurface {
+            pacer,
+            target,
+            window,
+        });
+        trace!(id = geom.id, "Windows overlay surface attached");
+        Ok(())
+    }
+
+    fn present(&self) {
+        if let Some(surface) = &self.surface {
+            surface.window.set_visible(true);
+            surface.window.focus();
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(surface) = &self.surface {
+            surface.pacer.request_redraw();
+        }
+    }
+
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        if let Some(surface) = &mut self.surface {
+            surface.window.set_cursor(cursor);
+        }
+    }
+
+    fn render(&mut self, mut frame: EguiFrame) -> Result<()> {
+        let Some(surface) = &self.surface else {
+            frame.textures_delta.clear();
+            return Ok(());
+        };
+        self.renderer.render(&surface.target, frame)
+    }
+}
+
+struct VsyncState {
+    armed: bool,
+    stopped: bool,
+}
+
+struct VsyncPacer {
+    state: Arc<(Mutex<VsyncState>, Condvar)>,
+}
+
+impl VsyncPacer {
+    fn new(output: Option<IDXGIOutput>, proxy: AppProxy<AppEvent>) -> Self {
+        let state = Arc::new((
+            Mutex::new(VsyncState {
+                armed: false,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            loop {
+                {
+                    let mut st = lock.lock().expect("vsync mutex poisoned");
+                    while !st.armed && !st.stopped {
+                        st = cvar.wait(st).expect("vsync mutex poisoned");
+                    }
+                    if st.stopped {
+                        return;
+                    }
+                }
+                let waited = match &output {
+                    Some(out) => unsafe { out.WaitForVBlank() }.is_ok(),
+                    None => false,
+                };
+                if !waited {
+                    let _ = unsafe { DwmFlush() };
+                }
+                {
+                    let mut st = lock.lock().expect("vsync mutex poisoned");
+                    if st.stopped {
+                        return;
+                    }
+                    st.armed = false;
+                }
+                proxy.send(AppEvent::OverlayRedrawRequested);
+            }
+        });
+        Self { state }
+    }
+
+    fn request_redraw(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("vsync mutex poisoned");
+        if !st.armed && !st.stopped {
+            st.armed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for VsyncPacer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("vsync mutex poisoned");
+        st.stopped = true;
+        cvar.notify_one();
+    }
+}
 
 struct WindowState {
     scale_factor: f32,
@@ -39,13 +192,13 @@ struct WindowState {
     cursor: HCURSOR,
 }
 
-pub(super) struct WinWindow {
+struct WinWindow {
     hwnd: HWND,
     state: *mut WindowState,
 }
 
 impl WinWindow {
-    pub(super) fn new(geometry: MonitorGeometry, proxy: AppProxy<AppEvent>) -> Result<Self> {
+    fn new(geometry: MonitorGeometry, proxy: AppProxy<AppEvent>) -> Result<Self> {
         let class_name = to_wide(OsStr::new("TakeItOverlayWindow"));
         let title = to_wide(OsStr::new("TakeIt"));
         let hinstance =
@@ -115,24 +268,20 @@ impl WinWindow {
         Ok(Self { hwnd, state })
     }
 
-    pub(super) fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
-    pub(super) fn set_visible(&self, visible: bool) {
+    fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
 
-    pub(super) fn focus(&self) {
+    fn focus(&self) {
         unsafe {
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));
         }
     }
 
-    pub(super) fn set_cursor(&mut self, icon: CursorIcon) {
+    fn set_cursor(&mut self, icon: CursorIcon) {
         let cursor = load_cursor(icon);
         unsafe {
             (*self.state).cursor = cursor;

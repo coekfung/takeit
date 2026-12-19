@@ -1,13 +1,19 @@
+mod monitor;
+mod overlay;
+mod render;
+mod ui;
+
 use std::sync::mpsc::Receiver;
 
 use anyhow::{Context, Result};
 use egui::{CursorIcon, Event};
 use tracing::{error, trace};
 
-use crate::capture::{CapturedMonitor, MonitorGeometry, PixelRect};
 use crate::export::{self, CroppedImage};
-use crate::overlay::OverlayBackend;
-use crate::ui::{CompleteKind, OverlayUi, UiAction, UiEffects};
+use ui::{CompleteKind, OverlayUi, UiAction, UiEffects};
+
+pub use monitor::{CapturedMonitor, MonitorGeometry, PixelRect, capture_current};
+pub use overlay::{NativeOverlay, OverlayBackend};
 
 pub enum CaptureOutcome {
     Cancel,

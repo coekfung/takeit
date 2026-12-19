@@ -4,10 +4,10 @@ mod selection;
 
 use std::time::Instant;
 
-use egui::{CursorIcon, Event, Key, PointerButton, Pos2, Rect, ViewportId, vec2};
+use egui::{CursorIcon, Event, Key, PointerButton, Pos2, Rect, ViewportId};
 
-use crate::capture::{MonitorGeometry, PixelRect};
-use crate::overlay::OverlayFrame;
+use super::render::EguiFrame;
+use super::{MonitorGeometry, PixelRect};
 use fade::Fade;
 use hud::ToolbarAction;
 use selection::SelectionState;
@@ -35,7 +35,7 @@ pub struct UiEffects {
 }
 
 struct PassOutput {
-    frame: OverlayFrame,
+    frame: EguiFrame,
     cursor: CursorIcon,
     toolbar_action: Option<ToolbarAction>,
     repaint: bool,
@@ -119,12 +119,12 @@ impl OverlayUi {
         effects
     }
 
-    pub fn render_initial(&mut self) -> (OverlayFrame, CursorIcon) {
+    pub fn render_initial(&mut self) -> (EguiFrame, CursorIcon) {
         let out = self.run_pass(0.0, true);
         (out.frame, out.cursor)
     }
 
-    pub fn render(&mut self) -> (Option<(OverlayFrame, CursorIcon)>, UiEffects) {
+    pub fn render(&mut self) -> (Option<(EguiFrame, CursorIcon)>, UiEffects) {
         let mut effects = UiEffects::default();
         let dim_opacity = self.fade.sample(Instant::now());
 
@@ -160,7 +160,8 @@ impl OverlayUi {
     }
 
     fn run_pass(&mut self, dim_opacity: f32, active: bool) -> PassOutput {
-        let raw_input = self.take_raw_input();
+        let screen_size = self.geometry.logical_size().into();
+        let raw_input = self.take_raw_input(screen_size);
         let pixel_size = (self.geometry.pixel_width, self.geometry.pixel_height);
 
         let mut bounds = Rect::NOTHING;
@@ -168,11 +169,10 @@ impl OverlayUi {
         let mut selection = active.then_some(&mut self.selection);
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             bounds = ui.max_rect();
-            toolbar_action = hud::draw_hud(ui, pixel_size, selection.as_deref_mut());
+            toolbar_action = hud::draw_hud(ui, pixel_size, dim_opacity, selection.as_deref_mut());
         });
         self.bounds = bounds;
 
-        let selection_rect = active.then(|| self.selection.rect()).flatten();
         let repaint = full_output
             .viewport_output
             .get(&ViewportId::ROOT)
@@ -182,9 +182,8 @@ impl OverlayUi {
             .tessellate(full_output.shapes, full_output.pixels_per_point);
 
         PassOutput {
-            frame: OverlayFrame {
-                dim_opacity,
-                selection_rect,
+            frame: EguiFrame {
+                screen_size,
                 pixels_per_point: full_output.pixels_per_point,
                 primitives,
                 textures_delta: full_output.textures_delta,
@@ -195,11 +194,10 @@ impl OverlayUi {
         }
     }
 
-    fn take_raw_input(&mut self) -> egui::RawInput {
-        let (logical_w, logical_h) = self.geometry.logical_size();
+    fn take_raw_input(&mut self, screen_size: [f32; 2]) -> egui::RawInput {
         let mut raw_input = self.raw_input.take();
         raw_input.time = Some(self.started.elapsed().as_secs_f64());
-        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(logical_w, logical_h)));
+        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, screen_size.into()));
         raw_input.viewport_id = ViewportId::ROOT;
         raw_input
             .viewports
