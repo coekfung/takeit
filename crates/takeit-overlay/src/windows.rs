@@ -3,18 +3,21 @@ use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use takeit_gfx::{D3d11Gpu, D3d11Target};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory, IDXGIOutput};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
@@ -24,15 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
     WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::{
-    CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayDesc, OverlayEvent,
-    OverlayHandler,
+    CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayEvent, OverlayHandler,
 };
 
 const WM_OVERLAY_VSYNC: u32 = WM_APP + 1;
@@ -51,22 +53,36 @@ impl Control<'_> {
     }
 
     pub(crate) fn close(&self) {
-        self.state.closed.set(true);
+        if !self.state.closed.replace(true) {
+            self.state.hide_and_stop();
+        }
     }
 }
 
 pub(crate) struct Pending {
     hwnd: HWND,
     scale_factor: f32,
+    logical_size: (f32, f32),
     target: Option<D3d11Target>,
     output: Option<IDXGIOutput>,
     cursor: Cell<HCURSOR>,
 }
 
 impl Pending {
-    pub(crate) fn new(desc: OverlayDesc, gpu: &D3d11Gpu) -> Result<Self> {
-        let hwnd = create_overlay_hwnd(desc)?;
-        let target = match gpu.create_target(hwnd, desc.pixel_width, desc.pixel_height) {
+    pub(crate) fn new(display_id: u32, gpu: &D3d11Gpu) -> Result<Self> {
+        let (hmonitor, rc) = monitor_for_display(display_id)?;
+        let width = u32::try_from(rc.right - rc.left)
+            .ok()
+            .filter(|&w| w > 0)
+            .with_context(|| format!("invalid monitor width for display {display_id}"))?;
+        let height = u32::try_from(rc.bottom - rc.top)
+            .ok()
+            .filter(|&h| h > 0)
+            .with_context(|| format!("invalid monitor height for display {display_id}"))?;
+        let hwnd = create_overlay_hwnd(rc.left, rc.top, width, height)?;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale_factor = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let target = match gpu.create_target(hwnd, width, height) {
             Ok(target) => target,
             Err(err) => {
                 unsafe {
@@ -75,10 +91,11 @@ impl Pending {
                 return Err(err);
             }
         };
-        let output = find_output(gpu.device(), desc);
+        let output = find_output(gpu.device(), hmonitor);
         Ok(Self {
             hwnd,
-            scale_factor: desc.normalized_scale(),
+            scale_factor,
+            logical_size: (width as f32 / scale_factor, height as f32 / scale_factor),
             target: Some(target),
             output,
             cursor: Cell::new(load_cursor(CursorIcon::Crosshair)),
@@ -89,6 +106,14 @@ impl Pending {
         self.target
             .as_ref()
             .expect("pending overlay missing target")
+    }
+
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        self.logical_size
     }
 
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
@@ -103,6 +128,7 @@ impl Pending {
         let state = Box::into_raw(Box::new(WindowState {
             hwnd,
             scale_factor: self.scale_factor,
+            logical_size: self.logical_size,
             pacer,
             target,
             handler: RefCell::new(Some(handler)),
@@ -137,6 +163,14 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    pub(crate) fn scale_factor(&self) -> f32 {
+        unsafe { &*self.state }.scale_factor
+    }
+
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        unsafe { &*self.state }.logical_size
+    }
+
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
         unsafe { &*self.state }.set_cursor(icon);
     }
@@ -167,6 +201,7 @@ impl Drop for Window {
 struct WindowState {
     hwnd: HWND,
     scale_factor: f32,
+    logical_size: (f32, f32),
     pacer: VsyncPacer,
     target: Option<D3d11Target>,
     handler: RefCell<Option<Box<dyn OverlayHandler>>>,
@@ -202,9 +237,6 @@ impl WindowState {
             };
             handler.on_event(&ctx, event);
         }
-        if self.closed.get() {
-            self.hide_and_stop();
-        }
     }
 
     fn dispatch_redraw(&self) {
@@ -221,9 +253,6 @@ impl WindowState {
                 inner: Control { state: self },
             };
             handler.on_redraw(&ctx, target);
-        }
-        if self.closed.get() {
-            self.hide_and_stop();
         }
     }
 
@@ -316,7 +345,7 @@ impl Drop for VsyncPacer {
     }
 }
 
-fn create_overlay_hwnd(desc: OverlayDesc) -> Result<HWND> {
+fn create_overlay_hwnd(x: i32, y: i32, width: u32, height: u32) -> Result<HWND> {
     let class_name = to_wide("TakeItOverlayWindow");
     let title = to_wide("TakeIt");
     let hinstance =
@@ -337,10 +366,10 @@ fn create_overlay_hwnd(desc: OverlayDesc) -> Result<HWND> {
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
-            desc.x,
-            desc.y,
-            desc.pixel_width as i32,
-            desc.pixel_height as i32,
+            x,
+            y,
+            width as i32,
+            height as i32,
             None,
             None,
             Some(hinstance.into()),
@@ -378,12 +407,52 @@ fn create_overlay_hwnd(desc: OverlayDesc) -> Result<HWND> {
     Ok(hwnd)
 }
 
-fn find_output(device: &ID3D11Device, desc: OverlayDesc) -> Option<IDXGIOutput> {
-    let pt = POINT {
-        x: desc.x + (desc.pixel_width as i32) / 2,
-        y: desc.y + (desc.pixel_height as i32) / 2,
+fn monitor_for_display(display_id: u32) -> Result<(HMONITOR, RECT)> {
+    struct Search {
+        target: u32,
+        found: Option<HMONITOR>,
+    }
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        if hmonitor.0 as u32 == search.target {
+            search.found = Some(hmonitor);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        target: display_id,
+        found: None,
     };
-    let hmonitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(std::ptr::from_mut(&mut search) as isize),
+        );
+    }
+    let hmonitor = search
+        .found
+        .with_context(|| format!("display {display_id} not found"))?;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmonitor, &mut info) }.as_bool() {
+        bail!("GetMonitorInfoW failed for display {display_id}");
+    }
+    Ok((hmonitor, info.rcMonitor))
+}
+
+fn find_output(device: &ID3D11Device, hmonitor: HMONITOR) -> Option<IDXGIOutput> {
     let dxgi_device: IDXGIDevice = device.cast().ok()?;
     let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
     let factory: IDXGIFactory = unsafe { adapter.GetParent() }.ok()?;
@@ -491,7 +560,7 @@ unsafe extern "system" fn wnd_proc(
             emit_button(state, lparam, MouseButton::Right, msg == WM_RBUTTONDOWN);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_KEYUP => {
             let vk = wparam.0 as u16;
             let key = if vk == VK_ESCAPE.0 {
                 Key::Escape
@@ -500,9 +569,9 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 return LRESULT(0);
             };
-            state.dispatch_event(OverlayEvent::KeyDown {
+            state.dispatch_event(OverlayEvent::Key {
                 key,
-                repeat: (lparam.0 & (1 << 30)) != 0,
+                pressed: msg == WM_KEYDOWN,
                 modifiers: current_modifiers(),
             });
             LRESULT(0)

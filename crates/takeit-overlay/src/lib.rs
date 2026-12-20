@@ -1,3 +1,5 @@
+#[cfg(feature = "egui")]
+mod egui;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -6,12 +8,15 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit-overlay currently supports macOS and Windows");
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
+
+#[cfg(feature = "egui")]
+pub use egui::EguiInput;
 
 #[cfg(target_os = "macos")]
 pub type NativeGpu = takeit_gfx::MetalGpu;
@@ -19,45 +24,6 @@ pub type NativeGpu = takeit_gfx::MetalGpu;
 pub type NativeGpu = takeit_gfx::D3d11Gpu;
 
 pub type RenderTarget = <NativeGpu as takeit_gfx::Gpu>::Target;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OverlayDesc {
-    /// Origin in the platform's desktop coordinates.
-    pub x: i32,
-    pub y: i32,
-    pub pixel_width: u32,
-    pub pixel_height: u32,
-    pub scale_factor: f32,
-}
-
-impl OverlayDesc {
-    pub fn normalized_scale(self) -> f32 {
-        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
-            self.scale_factor
-        } else {
-            1.0
-        }
-    }
-
-    pub fn logical_size(self) -> (f32, f32) {
-        let scale = self.normalized_scale();
-        (
-            self.pixel_width as f32 / scale,
-            self.pixel_height as f32 / scale,
-        )
-    }
-
-    fn validate(self) -> Result<()> {
-        if self.pixel_width == 0 || self.pixel_height == 0 {
-            bail!(
-                "cannot create empty overlay ({}x{})",
-                self.pixel_width,
-                self.pixel_height
-            );
-        }
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseButton {
@@ -107,9 +73,9 @@ pub enum OverlayEvent {
         y: f32,
         modifiers: Modifiers,
     },
-    KeyDown {
+    Key {
         key: Key,
-        repeat: bool,
+        pressed: bool,
         modifiers: Modifiers,
     },
     CloseRequested,
@@ -129,7 +95,7 @@ impl OverlayControl<'_> {
         self.inner.request_redraw();
     }
 
-    /// Hide the overlay and stop VSync immediately after the current callback returns.
+    /// Hide the overlay and stop VSync immediately.
     ///
     /// The caller still owns [`OverlayWindow`] and should drop it cleanly outside native callbacks.
     pub fn close(&self) {
@@ -149,15 +115,23 @@ pub struct PendingOverlay {
 }
 
 impl PendingOverlay {
-    pub fn new(desc: OverlayDesc, gpu: &NativeGpu) -> Result<Self> {
-        desc.validate()?;
+    /// Create a hidden fullscreen overlay covering the OS display identified by `display_id`.
+    pub fn new(display_id: u32, gpu: &NativeGpu) -> Result<Self> {
         Ok(Self {
-            inner: platform::Pending::new(desc, gpu)?,
+            inner: platform::Pending::new(display_id, gpu)?,
         })
     }
 
     pub fn target(&self) -> &RenderTarget {
         self.inner.target()
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.inner.scale_factor()
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        self.inner.logical_size()
     }
 
     pub fn set_cursor(&self, icon: CursorIcon) {
@@ -181,61 +155,19 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
+    pub fn scale_factor(&self) -> f32 {
+        self.inner.scale_factor()
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        self.inner.logical_size()
+    }
+
     pub fn set_cursor(&self, icon: CursorIcon) {
         self.inner.set_cursor(icon);
     }
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desc_normalizes_invalid_scale_factors() {
-        for scale in [0.0, -2.0, f32::NAN, f32::INFINITY] {
-            let desc = OverlayDesc {
-                x: 0,
-                y: 0,
-                pixel_width: 1920,
-                pixel_height: 1080,
-                scale_factor: scale,
-            };
-            assert_eq!(desc.normalized_scale(), 1.0);
-            assert_eq!(desc.logical_size(), (1920.0, 1080.0));
-        }
-
-        let retina = OverlayDesc {
-            x: 100,
-            y: 50,
-            pixel_width: 2880,
-            pixel_height: 1800,
-            scale_factor: 2.0,
-        };
-        assert_eq!(retina.logical_size(), (1440.0, 900.0));
-    }
-
-    #[test]
-    fn desc_rejects_zero_dimensions() {
-        let zero_w = OverlayDesc {
-            x: 0,
-            y: 0,
-            pixel_width: 0,
-            pixel_height: 100,
-            scale_factor: 1.0,
-        };
-        assert!(zero_w.validate().is_err());
-
-        let zero_h = OverlayDesc {
-            x: 0,
-            y: 0,
-            pixel_width: 100,
-            pixel_height: 0,
-            scale_factor: 1.0,
-        };
-        assert!(zero_h.validate().is_err());
     }
 }

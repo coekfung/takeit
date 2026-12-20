@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -12,15 +12,15 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    MainThreadMarker, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    MainThreadMarker, NSNumber, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSString,
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use takeit_gfx::MetalGpu;
 
 use crate::{
-    CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayDesc, OverlayEvent,
-    OverlayHandler,
+    CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayEvent, OverlayHandler,
 };
 
 const KEYCODE_RETURN: u16 = 36;
@@ -41,19 +41,27 @@ impl Control<'_> {
     }
 
     pub(crate) fn close(&self) {
-        self.view.ivars().closed.set(true);
+        if !self.view.ivars().closed.replace(true) {
+            self.view.hide_and_stop();
+        }
     }
 }
 
 pub(crate) struct Pending {
     panel: Option<Retained<OverlayPanel>>,
+    scale_factor: f32,
+    logical_size: (f32, f32),
 }
 
 impl Pending {
-    pub(crate) fn new(desc: OverlayDesc, gpu: &MetalGpu) -> Result<Self> {
+    pub(crate) fn new(display_id: u32, gpu: &MetalGpu) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("overlay must open on the main thread")?;
-        let panel = OverlayPanel::new(mtm, desc, gpu.device())?;
-        Ok(Self { panel: Some(panel) })
+        let (panel, scale_factor, logical_size) = OverlayPanel::new(mtm, display_id, gpu.device())?;
+        Ok(Self {
+            panel: Some(panel),
+            scale_factor,
+            logical_size,
+        })
     }
 
     pub(crate) fn target(&self) -> &CAMetalLayer {
@@ -61,6 +69,14 @@ impl Pending {
             .as_ref()
             .expect("pending overlay missing")
             .layer()
+    }
+
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        self.logical_size
     }
 
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
@@ -80,7 +96,11 @@ impl Pending {
         view.attach_display_link();
         *view.ivars().handler.borrow_mut() = Some(handler);
         panel.makeKeyAndOrderFront(None);
-        Window { panel }
+        Window {
+            panel,
+            scale_factor: self.scale_factor,
+            logical_size: self.logical_size,
+        }
     }
 }
 
@@ -94,9 +114,19 @@ impl Drop for Pending {
 
 pub(crate) struct Window {
     panel: Retained<OverlayPanel>,
+    scale_factor: f32,
+    logical_size: (f32, f32),
 }
 
 impl Window {
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        self.logical_size
+    }
+
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
         self.panel.view().set_cursor(icon);
     }
@@ -273,23 +303,19 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            let key = match event.keyCode() {
-                KEYCODE_ESCAPE => Key::Escape,
-                KEYCODE_RETURN | KEYCODE_KP_ENTER => Key::Enter,
-                _ => return,
-            };
-            self.dispatch_event(OverlayEvent::KeyDown {
-                key,
-                repeat: event.isARepeat(),
-                modifiers: modifiers_from(event.modifierFlags()),
-            });
+            self.emit_key(event, true);
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            self.emit_key(event, false);
         }
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
-            self.dispatch_event(OverlayEvent::KeyDown {
+            self.dispatch_event(OverlayEvent::Key {
                 key: Key::Escape,
-                repeat: false,
+                pressed: true,
                 modifiers: Modifiers::default(),
             });
         }
@@ -300,18 +326,19 @@ impl OverlayView {
     fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
-        desc: OverlayDesc,
+        scale_factor: f32,
         device: &ProtocolObject<dyn MTLDevice>,
     ) -> Retained<Self> {
+        let scale = f64::from(scale_factor);
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
         layer.setOpaque(false);
-        layer.setContentsScale(f64::from(desc.normalized_scale()));
+        layer.setContentsScale(scale);
         layer.setDrawableSize(CGSize::new(
-            f64::from(desc.pixel_width),
-            f64::from(desc.pixel_height),
+            (frame.size.width * scale).round().max(1.0),
+            (frame.size.height * scale).round().max(1.0),
         ));
 
         let this = mtm.alloc::<Self>().set_ivars(ViewIvars {
@@ -342,9 +369,6 @@ impl OverlayView {
             };
             handler.on_event(&ctx, event);
         }
-        if self.ivars().closed.get() {
-            self.hide_and_stop();
-        }
     }
 
     fn dispatch_redraw(&self) {
@@ -358,9 +382,6 @@ impl OverlayView {
                 inner: Control { view: self },
             };
             handler.on_redraw(&ctx, &self.ivars().layer);
-        }
-        if self.ivars().closed.get() {
-            self.hide_and_stop();
         }
     }
 
@@ -424,6 +445,19 @@ impl OverlayView {
         });
     }
 
+    fn emit_key(&self, event: &NSEvent, pressed: bool) {
+        let key = match event.keyCode() {
+            KEYCODE_ESCAPE => Key::Escape,
+            KEYCODE_RETURN | KEYCODE_KP_ENTER => Key::Enter,
+            _ => return,
+        };
+        self.dispatch_event(OverlayEvent::Key {
+            key,
+            pressed,
+            modifiers: modifiers_from(event.modifierFlags()),
+        });
+    }
+
     fn set_cursor(&self, icon: CursorIcon) {
         if self.ivars().cursor_icon.replace(icon) != icon {
             *self.ivars().cursor.borrow_mut() = cursor_for_icon(icon);
@@ -458,21 +492,24 @@ impl OverlayView {
 impl OverlayPanel {
     fn new(
         mtm: MainThreadMarker,
-        desc: OverlayDesc,
+        display_id: u32,
         device: &ProtocolObject<dyn MTLDevice>,
-    ) -> Result<Retained<Self>> {
-        let frame = cocoa_frame_for(mtm, desc);
-        let view_frame = NSRect::new(NSPoint::ZERO, frame.size);
-        let view = OverlayView::new(mtm, view_frame, desc, device);
+    ) -> Result<(Retained<Self>, f32, (f32, f32))> {
+        let screen = screen_for_display(mtm, display_id)?;
+        let frame = screen.frame();
+        let scale_factor = screen.backingScaleFactor() as f32;
+        let local_frame = NSRect::new(NSPoint::ZERO, frame.size);
+        let view = OverlayView::new(mtm, local_frame, scale_factor, device);
 
         let alloc = mtm.alloc::<Self>().set_ivars(PanelIvars { view });
         let panel: Option<Retained<Self>> = unsafe {
             msg_send![
                 super(alloc),
-                initWithContentRect: frame,
+                initWithContentRect: local_frame,
                 styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
                 backing: NSBackingStoreType::Buffered,
                 defer: false,
+                screen: Some(&*screen),
             ]
         };
         let panel = panel.context("failed to allocate macOS overlay NSPanel")?;
@@ -497,7 +534,11 @@ impl OverlayPanel {
         panel.setFrame_display(frame, false);
         view.updateTrackingAreas();
 
-        Ok(panel)
+        Ok((
+            panel,
+            scale_factor,
+            (frame.size.width as f32, frame.size.height as f32),
+        ))
     }
 
     fn view(&self) -> &OverlayView {
@@ -528,17 +569,19 @@ fn modifiers_from(flags: NSEventModifierFlags) -> Modifiers {
     }
 }
 
-fn cocoa_frame_for(mtm: MainThreadMarker, desc: OverlayDesc) -> NSRect {
-    let primary_height = NSScreen::screens(mtm)
-        .firstObject()
-        .map(|s| s.frame().size.height)
-        .unwrap_or(0.0);
-    let (width, height) = desc.logical_size();
-    let cocoa_y = primary_height - (f64::from(desc.y) + f64::from(height));
-    NSRect::new(
-        NSPoint::new(f64::from(desc.x), cocoa_y),
-        NSSize::new(f64::from(width), f64::from(height)),
-    )
+fn screen_for_display(mtm: MainThreadMarker, display_id: u32) -> Result<Retained<NSScreen>> {
+    let key = NSString::from_str("NSScreenNumber");
+    let screens = NSScreen::screens(mtm);
+    for i in 0..screens.count() {
+        let screen = screens.objectAtIndex(i);
+        if let Some(val) = screen.deviceDescription().objectForKey(&key)
+            && let Ok(num) = val.downcast::<NSNumber>()
+            && num.unsignedIntValue() == display_id
+        {
+            return Ok(screen);
+        }
+    }
+    bail!("display {display_id} not found")
 }
 
 fn cursor_for_icon(icon: CursorIcon) -> Retained<NSCursor> {
