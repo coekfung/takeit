@@ -1,0 +1,32 @@
+[package]
+name = "takeit-capture"
+version = "0.1.0"
+edition = "2024"
+description = "Screen capture, overlay rendering, and selection UI for TakeIt"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+egui = { version = "0.38", features = ["default_fonts"] }
+takeit-egui = { path = "../takeit-egui" }
+takeit-gfx = { path = "../takeit-gfx" }
+takeit-overlay = { path = "../takeit-overlay", features = ["egui"] }
+tracing = "0.1"
+xcap = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventTypes",
+    "CGWindow",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+takeit-gfx = { path = "../takeit-gfx", default-features = false, features = ["build"] }
