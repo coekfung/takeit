@@ -1,0 +1,57 @@
+[package]
+name = "takeit-app"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop application shell for TakeIt"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "7"
+documented = "0.10"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rust-i18n = "4"
+serde = { version = "1", features = ["derive"] }
+sys-locale = "0.3"
+takeit-capture = { path = "../takeit-capture" }
+takeit-pin = { path = "../takeit-pin" }
+toml = "1"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.28"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFString",
+    "CFUserNotification",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSGeometry",
+    "NSString",
+    "NSURL",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

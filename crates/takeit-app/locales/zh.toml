@@ -1,0 +1,19 @@
+[tray]
+capture = "截图"
+open_save_dir = "打开截图文件夹"
+open_config_dir = "打开配置文件夹"
+restart = "重启"
+quit = "退出"
+
+[dialog]
+error_title = "TakeIt 错误"
+logs = "日志目录：%{path}"
+ok = "确定"
+permission_title = "需要录屏权限"
+screen_capture_permission_macos = "TakeIt 需要“录屏与系统录音”权限才能截图。请在“系统设置 > 隐私与安全性 > 录屏与系统录音”中允许 TakeIt，然后重启应用。"
+
+[pin]
+copy = "复制"
+save = "保存"
+reset_size = "实际大小"
+close = "关闭"
