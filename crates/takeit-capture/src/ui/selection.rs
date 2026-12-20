@@ -87,6 +87,14 @@ impl SelectionState {
         self.rect.is_some() && self.drag.is_none()
     }
 
+    pub(super) fn show_loupe(&self) -> bool {
+        self.rect.is_none()
+            || matches!(
+                self.drag,
+                Some(DragMode::Creating { .. } | DragMode::Resizing { .. })
+            )
+    }
+
     fn hit_test(&self, pos: Pos2) -> HitTest {
         let Some(rect) = self.rect else {
             return HitTest::Outside;
@@ -334,5 +342,29 @@ mod tests {
             state.rect(),
             Some(Rect::from_min_max(pos2(40.0, 100.0), pos2(100.0, 250.0)))
         );
+    }
+
+    #[test]
+    fn show_loupe_tracks_aiming_and_resize_states() {
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let mut state = SelectionState::default();
+        assert!(state.show_loupe());
+
+        state.begin_drag(pos2(100.0, 100.0), bounds);
+        assert!(state.show_loupe());
+        state.update_drag(pos2(300.0, 250.0), bounds);
+        state.end_drag();
+        assert!(!state.show_loupe());
+
+        // Moving body hides loupe.
+        state.begin_drag(pos2(200.0, 175.0), bounds);
+        assert!(!state.show_loupe());
+        state.end_drag();
+
+        // Resizing handle shows loupe again.
+        state.begin_drag(pos2(300.0, 250.0), bounds);
+        assert!(state.show_loupe());
+        state.end_drag();
+        assert!(!state.show_loupe());
     }
 }

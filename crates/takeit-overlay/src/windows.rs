@@ -5,7 +5,7 @@ use std::thread;
 
 use anyhow::{Context, Result, bail};
 use takeit_gfx::{D3d11Gpu, D3d11Target};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
@@ -23,8 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR,
-    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -61,6 +61,7 @@ impl Control<'_> {
 
 pub(crate) struct Pending {
     hwnd: HWND,
+    monitor_rect: RECT,
     scale_factor: f32,
     logical_size: (f32, f32),
     target: Option<D3d11Target>,
@@ -94,6 +95,7 @@ impl Pending {
         let output = find_output(gpu.device(), hmonitor);
         Ok(Self {
             hwnd,
+            monitor_rect: rc,
             scale_factor,
             logical_size: (width as f32 / scale_factor, height as f32 / scale_factor),
             target: Some(target),
@@ -114,6 +116,19 @@ impl Pending {
 
     pub(crate) fn logical_size(&self) -> (f32, f32) {
         self.logical_size
+    }
+
+    pub(crate) fn pointer_pos(&self) -> Option<(f32, f32)> {
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt) }.ok()?;
+        let rc = self.monitor_rect;
+        if pt.x < rc.left || pt.x > rc.right || pt.y < rc.top || pt.y > rc.bottom {
+            return None;
+        }
+        Some((
+            (pt.x - rc.left) as f32 / self.scale_factor,
+            (pt.y - rc.top) as f32 / self.scale_factor,
+        ))
     }
 
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {

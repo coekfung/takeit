@@ -113,6 +113,21 @@ impl EguiRenderer {
         })
     }
 
+    pub fn register_user_texture<G: Gpu>(
+        &mut self,
+        gpu: &mut G,
+        id: u64,
+        texture: GfxTextureId,
+        sampler: SamplerDesc,
+    ) -> Result<egui::TextureId> {
+        if let Entry::Vacant(entry) = self.samplers.entry(sampler) {
+            entry.insert(gpu.create_sampler(sampler)?);
+        }
+        let tex_id = egui::TextureId::User(id);
+        self.textures.insert(tex_id, (texture, sampler));
+        Ok(tex_id)
+    }
+
     pub fn update_textures<G: Gpu>(
         &mut self,
         gpu: &mut G,
@@ -201,7 +216,9 @@ impl EguiRenderer {
 
     pub fn free_textures<G: Gpu>(&mut self, gpu: &mut G, delta: &mut TexturesDelta) {
         for id in delta.free.drain() {
-            if let Some((tex_id, _)) = self.textures.remove(&id) {
+            if matches!(id, egui::TextureId::Managed(_))
+                && let Some((tex_id, _)) = self.textures.remove(&id)
+            {
                 gpu.delete_texture(tex_id);
             }
         }

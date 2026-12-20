@@ -5,17 +5,17 @@ use egui::{
 
 use crate::{CaptureEvent, PinRequest};
 
-use super::OverlayUi;
 use super::selection::Handle;
+use super::{OverlayUi, Phase, loupe};
 
 const MAX_DIM_ALPHA: f32 = 96.0;
 const ACCENT: Color32 = Color32::from_rgb(3, 105, 161);
 const BORDER_WIDTH: f32 = 1.5;
 const HANDLE_RADIUS: f32 = 3.5;
 
-const HUD_BG: Color32 = Color32::from_rgba_unmultiplied_const(26, 26, 28, 232);
+pub(super) const HUD_BG: Color32 = Color32::from_rgba_unmultiplied_const(26, 26, 28, 232);
 const HUD_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 42);
-const ICON_COLOR: Color32 = Color32::from_rgb(244, 244, 245);
+pub(super) const ICON_COLOR: Color32 = Color32::from_rgb(244, 244, 245);
 const CANCEL_HOVER_BG: Color32 = Color32::from_rgba_unmultiplied_const(239, 68, 68, 72);
 const CANCEL_HOVER_ICON: Color32 = Color32::from_rgb(252, 165, 165);
 const BTN_HOVER_BG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 34);
@@ -53,20 +53,31 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
         let painter = ui.painter();
         let rect = self.selection.rect();
         draw_dim_mask(painter, bounds, rect, dim_opacity);
-        let Some(sel_rect) = rect else {
-            return;
-        };
-        draw_selection_chrome(painter, sel_rect);
-        if let Some(px) = self.selection.pixel_rect(
-            bounds,
-            self.captured.pixel_width,
-            self.captured.pixel_height,
-        ) {
-            draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
+        if let Some(sel_rect) = rect {
+            draw_selection_chrome(painter, sel_rect);
+            if let Some(px) = self.selection.pixel_rect(
+                bounds,
+                self.captured.pixel_width,
+                self.captured.pixel_height,
+            ) {
+                draw_size_pill(painter, bounds, sel_rect, px.width, px.height);
+            }
+            if !self.selection.is_dragging() {
+                let toolbar_id = ui.make_persistent_id("overlay_toolbar");
+                self.show_toolbar(ui, toolbar_id, sel_rect, bounds);
+            }
         }
-        if !self.selection.is_dragging() {
-            let toolbar_id = ui.make_persistent_id("overlay_toolbar");
-            self.show_toolbar(ui, toolbar_id, sel_rect, bounds);
+        if self.phase == Phase::Active
+            && self.selection.show_loupe()
+            && let Some(pos) = canvas.interact_pointer_pos().or_else(|| canvas.hover_pos())
+        {
+            loupe::draw(
+                ui,
+                bounds,
+                pos,
+                (self.captured.pixel_width, self.captured.pixel_height),
+                self.screenshot_tex,
+            );
         }
     }
 

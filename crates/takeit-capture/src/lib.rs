@@ -122,9 +122,9 @@ impl CaptureHost {
             },
             Some(&captured.rgba),
         )?;
-        renderer.set_screenshot(screenshot);
+        let screenshot_tex = renderer.set_screenshot(screenshot)?;
 
-        let window = open_overlay(captured, renderer, on_event)?;
+        let window = open_overlay(captured, renderer, screenshot_tex, on_event)?;
         self.active = Some(window);
         trace!(id = display_id, "capture overlay opened");
         Ok(())
@@ -139,6 +139,7 @@ impl CaptureHost {
 fn open_overlay(
     captured: CapturedMonitor,
     renderer: OverlayRenderer<NativeGpu>,
+    screenshot_tex: egui::TextureId,
     on_event: impl FnOnce(CaptureEvent) + 'static,
 ) -> Result<OverlayWindow> {
     let pending = PendingOverlay::new(captured.display_id, renderer.gpu())?;
@@ -152,7 +153,7 @@ fn open_overlay(
         renderer,
         egui_ctx,
         egui_input: EguiInput::new(pending.logical_size(), pending.scale_factor()),
-        ui: OverlayUi::new(captured, on_event),
+        ui: OverlayUi::new(captured, screenshot_tex, on_event),
     };
 
     let output = session.egui_ctx.run_ui(session.egui_input.take(), |ui| {
@@ -161,6 +162,11 @@ fn open_overlay(
     session.render(pending.target(), output, |icon| pending.set_cursor(icon))?;
 
     session.ui.start_fade_in();
+    if let Some((x, y)) = pending.pointer_pos() {
+        session
+            .egui_input
+            .on_event(OverlayEvent::PointerMoved { x, y });
+    }
     let overlay = pending.show(session);
     overlay.request_redraw();
     Ok(overlay)

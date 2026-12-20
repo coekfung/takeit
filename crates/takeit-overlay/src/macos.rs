@@ -79,6 +79,17 @@ impl Pending {
         self.logical_size
     }
 
+    pub(crate) fn pointer_pos(&self) -> Option<(f32, f32)> {
+        let frame = self.panel.as_ref()?.frame();
+        let mouse = NSEvent::mouseLocation();
+        let x = (mouse.x - frame.origin.x) as f32;
+        let y = (frame.origin.y + frame.size.height - mouse.y) as f32;
+        if x < 0.0 || y < 0.0 || x > frame.size.width as f32 || y > frame.size.height as f32 {
+            return None;
+        }
+        Some((x, y))
+    }
+
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
         self.panel
             .as_ref()

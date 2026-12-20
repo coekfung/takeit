@@ -134,6 +134,10 @@ impl PendingOverlay {
         self.inner.logical_size()
     }
 
+    pub fn pointer_pos(&self) -> Option<(f32, f32)> {
+        self.inner.pointer_pos()
+    }
+
     pub fn set_cursor(&self, icon: CursorIcon) {
         self.inner.set_cursor(icon);
     }

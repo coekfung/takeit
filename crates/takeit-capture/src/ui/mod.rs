@@ -1,8 +1,9 @@
 mod hud;
+mod loupe;
 mod selection;
 
 use egui::emath::easing::quadratic_in_out;
-use egui::{CursorIcon, Key, Modifiers, Rect, Ui};
+use egui::{CursorIcon, Key, Modifiers, Rect, TextureId, Ui};
 use tracing::error;
 
 use crate::monitor::CapturedMonitor;
@@ -20,15 +21,17 @@ enum Phase {
 
 pub(crate) struct OverlayUi<F> {
     captured: CapturedMonitor,
+    screenshot_tex: TextureId,
     phase: Phase,
     selection: SelectionState,
     on_event: Option<F>,
 }
 
 impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
-    pub(crate) fn new(captured: CapturedMonitor, on_event: F) -> Self {
+    pub(crate) fn new(captured: CapturedMonitor, screenshot_tex: TextureId, on_event: F) -> Self {
         Self {
             captured,
+            screenshot_tex,
             phase: Phase::Hidden,
             selection: SelectionState::default(),
             on_event: Some(on_event),
@@ -164,7 +167,7 @@ mod tests {
     fn fade_in_interrupts_smoothly_on_escape_until_cancel() {
         let ctx = egui::Context::default();
         let (tx, rx) = mpsc::channel();
-        let mut overlay = OverlayUi::new(test_monitor(800, 600), move |ev| {
+        let mut overlay = OverlayUi::new(test_monitor(800, 600), TextureId::User(0), move |ev| {
             let _ = tx.send(ev);
         });
 

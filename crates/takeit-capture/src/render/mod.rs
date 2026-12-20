@@ -2,9 +2,11 @@ mod screenshot;
 
 use anyhow::Result;
 use takeit_egui::{EguiFrame, EguiRenderer};
-use takeit_gfx::{Gpu, PassAction, TextureId};
+use takeit_gfx::{Gpu, PassAction, SamplerDesc, TextureId};
 
 use screenshot::ScreenshotPipeline;
+
+const SCREENSHOT_TEXTURE_ID: u64 = 0;
 
 /// Platform-agnostic two-pass overlay renderer (screenshot background + egui HUD).
 pub(crate) struct OverlayRenderer<G: Gpu> {
@@ -32,8 +34,14 @@ impl<G: Gpu> OverlayRenderer<G> {
         &mut self.gpu
     }
 
-    pub(crate) fn set_screenshot(&mut self, texture: TextureId) {
+    pub(crate) fn set_screenshot(&mut self, texture: TextureId) -> Result<egui::TextureId> {
         self.screenshot.set_texture(&mut self.gpu, texture);
+        self.egui.register_user_texture(
+            &mut self.gpu,
+            SCREENSHOT_TEXTURE_ID,
+            texture,
+            SamplerDesc::NEAREST_CLAMP,
+        )
     }
 
     pub(crate) fn render(&mut self, target: &G::Target, mut frame: EguiFrame) -> Result<()> {
