@@ -1,0 +1,78 @@
+[package]
+name = "takeit-gfx"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal Metal and D3D11 rendering backend for TakeIt"
+license = "MIT"
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:anyhow",
+    "dep:tracing",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-io-surface",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+    "dep:windows",
+    "windows?/Win32_Foundation",
+    "windows?/Win32_Graphics_Direct3D",
+    "windows?/Win32_Graphics_Direct3D11",
+    "windows?/Win32_Graphics_DirectComposition",
+    "windows?/Win32_Graphics_Dxgi",
+    "windows?/Win32_Graphics_Dxgi_Common",
+]
+build = [
+    "dep:windows",
+    "windows?/Win32_Graphics_Direct3D",
+    "windows?/Win32_Graphics_Direct3D_Fxc",
+]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+tracing = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "NSError",
+    "NSObject",
+    "NSString",
+] }
+objc2-io-surface = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "IOSurfaceRef",
+] }
+objc2-metal = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "MTLAllocation",
+    "MTLArgument",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "MTLVertexDescriptor",
+    "objc2-io-surface",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "CALayer",
+    "CAMetalLayer",
+    "objc2-metal",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true }
