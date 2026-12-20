@@ -53,8 +53,6 @@ pub enum CaptureEvent {
 }
 
 pub struct CaptureHost {
-    #[cfg(target_os = "windows")]
-    cache: takeit_gfx::DeviceCache,
     active: Option<OverlayWindow>,
 }
 
@@ -66,11 +64,7 @@ impl Default for CaptureHost {
 
 impl CaptureHost {
     pub fn new() -> Self {
-        Self {
-            #[cfg(target_os = "windows")]
-            cache: None,
-            active: None,
-        }
+        Self { active: None }
     }
 
     pub fn is_active(&self) -> bool {
@@ -100,8 +94,7 @@ impl CaptureHost {
 
         let capture = thread::spawn(monitor::capture_current);
         // Initialize the GPU pipelines while the capture thread reads the screen.
-        let mut renderer = self
-            .create_gpu()
+        let mut renderer = NativeGpu::new()
             .and_then(OverlayRenderer::new)
             .context("failed to initialize overlay")?;
 
@@ -129,17 +122,6 @@ impl CaptureHost {
 
     pub fn close(&mut self) {
         self.active = None;
-    }
-
-    fn create_gpu(&mut self) -> Result<NativeGpu> {
-        #[cfg(target_os = "macos")]
-        {
-            takeit_gfx::MetalGpu::new()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            takeit_gfx::D3d11Gpu::new(&mut self.cache)
-        }
     }
 }
 

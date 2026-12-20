@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 
 use anyhow::{Context, Result, bail};
@@ -44,7 +45,12 @@ use crate::{
 
 const MIN_STREAM_BUFFER_BYTES: usize = 4096;
 
-pub type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
+type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
+
+thread_local! {
+    /// Device reused by later sessions on the same thread.
+    static DEVICE_CACHE: RefCell<DeviceCache> = const { RefCell::new(None) };
+}
 
 pub struct D3d11Target {
     _target: IDCompositionTarget,
@@ -172,8 +178,8 @@ impl Drop for D3d11Gpu {
 }
 
 impl D3d11Gpu {
-    pub fn new(cache: &mut DeviceCache) -> Result<Self> {
-        let gpu = D3d11Device::acquire(cache)?;
+    pub fn new() -> Result<Self> {
+        let gpu = DEVICE_CACHE.with_borrow_mut(D3d11Device::acquire)?;
         let device = &gpu.device;
 
         let dxgi_device: IDXGIDevice = device.cast().context("failed to query IDXGIDevice")?;
