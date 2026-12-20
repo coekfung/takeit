@@ -1,3 +1,15 @@
+[workspace]
+members = [
+    ".",
+    "crates/takeit-gfx",
+    "crates/takeit-egui",
+    "crates/takeit-overlay",
+    "crates/takeit-capture",
+    "crates/takeit-pin",
+    "crates/takeit-app",
+]
+resolver = "3"
+
 [package]
 name = "takeit"
 version = "0.1.0"
@@ -6,158 +18,7 @@ description = "Lightweight cross-platform screenshot utility"
 license = "MIT"
 
 [dependencies]
-anyhow = "1"
-arboard = "3"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "7"
-documented = "0.10"
-egui = { version = "0.38", features = ["default_fonts"] }
-global-hotkey = "0.11"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-rust-i18n = "4"
-serde = { version = "1", features = ["derive"] }
-sys-locale = "0.3"
-toml = "1"
-toml_edit = "0.25"
-tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.28"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = { version = "0.6", default-features = false, features = ["std"] }
-dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std",
-    "NSApplication",
-    "NSColor",
-    "NSCursor",
-    "NSEvent",
-    "NSGraphics",
-    "NSGraphicsContext",
-    "NSMenu",
-    "NSMenuItem",
-    "NSPanel",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSScreen",
-    "NSTrackingArea",
-    "NSView",
-    "NSWindow",
-    "NSWorkspace",
-    "objc2-quartz-core",
-] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = [
-    "std",
-    "CFCGTypes",
-    "CFData",
-    "CFDate",
-    "CFString",
-    "CFURL",
-    "CFUserNotification",
-] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = [
-    "std",
-    "CGColor",
-    "CGColorSpace",
-    "CGDataProvider",
-    "CGDirectDisplay",
-    "CGError",
-    "CGEvent",
-    "CGEventTypes",
-    "CGImage",
-    "CGWindow",
-] }
-objc2-core-media = { version = "0.3", default-features = false, features = [
-    "std",
-    "CMSampleBuffer",
-    "objc2-core-video",
-] }
-objc2-core-video = { version = "0.3", default-features = false, features = [
-    "std",
-    "CVBuffer",
-    "CVImageBuffer",
-    "CVPixelBuffer",
-    "CVPixelBufferIOSurface",
-    "objc2-io-surface",
-] }
-objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std",
-    "NSArray",
-    "NSDate",
-    "NSError",
-    "NSGeometry",
-    "NSObjCRuntime",
-    "NSObject",
-    "NSRunLoop",
-    "NSString",
-    "NSURL",
-] }
-objc2-io-surface = { version = "0.3", default-features = false, features = [
-    "std",
-    "IOSurfaceRef",
-    "IOSurfaceTypes",
-    "libc",
-    "objc2-core-foundation",
-] }
-objc2-metal = { version = "0.3", default-features = false, features = [
-    "std",
-    "MTLAllocation",
-    "MTLArgument",
-    "MTLBuffer",
-    "MTLCommandBuffer",
-    "MTLCommandEncoder",
-    "MTLCommandQueue",
-    "MTLDevice",
-    "MTLDrawable",
-    "MTLLibrary",
-    "MTLPixelFormat",
-    "MTLRenderCommandEncoder",
-    "MTLRenderPass",
-    "MTLRenderPipeline",
-    "MTLResource",
-    "MTLSampler",
-    "MTLTexture",
-    "MTLTypes",
-    "objc2-io-surface",
-] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = [
-    "std",
-    "CADisplayLink",
-    "CALayer",
-    "CAMetalLayer",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "objc2-metal",
-] }
-objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
-    "std",
-    "SCScreenshotManager",
-    "SCShareableContent",
-    "SCStream",
-    "block2",
-    "objc2-core-foundation",
-    "objc2-core-graphics",
-    "objc2-core-media",
-] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_System_LibraryLoader",
-    "Win32_UI_Controls",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-xcap = "0.10"
+takeit-app = { path = "crates/takeit-app" }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
