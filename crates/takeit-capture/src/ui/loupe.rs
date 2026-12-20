@@ -3,6 +3,7 @@ use egui::{
 };
 
 use super::hud::{HUD_BG, ICON_COLOR};
+use super::selection::to_pixel_pos;
 
 const GRID_COLS: u32 = 19;
 const GRID_ROWS: u32 = 13;
@@ -125,26 +126,6 @@ fn draw_preview(
     painter.add(arm_mesh);
 }
 
-fn to_pixel_pos(
-    pos: Pos2,
-    bounds: Rect,
-    pixel_width: u32,
-    pixel_height: u32,
-) -> Option<(u32, u32)> {
-    if bounds.width() <= 0.0 || bounds.height() <= 0.0 || pixel_width == 0 || pixel_height == 0 {
-        return None;
-    }
-    let scale_x = pixel_width as f32 / bounds.width();
-    let scale_y = pixel_height as f32 / bounds.height();
-    let px = ((pos.x - bounds.min.x) * scale_x)
-        .floor()
-        .clamp(0.0, (pixel_width - 1) as f32) as u32;
-    let py = ((pos.y - bounds.min.y) * scale_y)
-        .floor()
-        .clamp(0.0, (pixel_height - 1) as f32) as u32;
-    Some((px, py))
-}
-
 fn sample_window(
     preview_rect: Rect,
     px: u32,
@@ -207,23 +188,6 @@ fn place_card(cursor: Pos2, size: Vec2, bounds: Rect) -> Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maps_logical_cursor_to_retina_pixel_index() {
-        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1470.0, 956.0));
-        assert_eq!(
-            to_pixel_pos(pos2(0.0, 0.0), bounds, 2940, 1912),
-            Some((0, 0))
-        );
-        assert_eq!(
-            to_pixel_pos(pos2(100.25, 50.75), bounds, 2940, 1912),
-            Some((200, 101))
-        );
-        assert_eq!(
-            to_pixel_pos(pos2(1470.0, 956.0), bounds, 2940, 1912),
-            Some((2939, 1911))
-        );
-    }
 
     #[test]
     fn sample_window_clips_screen_corners_without_smearing() {

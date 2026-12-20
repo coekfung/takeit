@@ -2821,6 +2821,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "egui",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "takeit-egui",
  "takeit-gfx",

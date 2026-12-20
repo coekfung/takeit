@@ -3,9 +3,9 @@ use egui::{
     PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use crate::{CaptureEvent, PinRequest};
+use crate::{CaptureEvent, PinRequest, PixelRect};
 
-use super::selection::Handle;
+use super::selection::{Handle, from_pixel_rect, to_pixel_pos};
 use super::{OverlayUi, Phase, loupe};
 
 const MAX_DIM_ALPHA: f32 = 96.0;
@@ -27,8 +27,23 @@ const TOOLBAR_DEFAULT_HEIGHT: f32 = 36.0;
 impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
     pub(super) fn draw_hud(&mut self, ui: &mut Ui, dim_opacity: f32) {
         let bounds = ui.max_rect();
-        let canvas = ui.interact(bounds, ui.make_persistent_id("canvas"), Sense::drag());
+        let sense = if self.selection.rect().is_none() {
+            Sense::click_and_drag()
+        } else {
+            Sense::drag()
+        };
+        let canvas = ui.interact(bounds, ui.make_persistent_id("canvas"), sense);
 
+        if self.phase == Phase::Active
+            && self.selection.rect().is_none()
+            && canvas.clicked_by(PointerButton::Primary)
+            && let Some(pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| canvas.interact_pointer_pos())
+            && let Some((win_rect, _)) = self.window_at(pos, bounds)
+        {
+            self.selection.select(win_rect);
+        }
         if canvas.drag_started_by(PointerButton::Primary)
             && !self.selection.is_dragging()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
@@ -52,7 +67,19 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
 
         let painter = ui.painter();
         let rect = self.selection.rect();
-        draw_dim_mask(painter, bounds, rect, dim_opacity);
+        let hovered_window = if rect.is_none() && self.phase == Phase::Active {
+            canvas
+                .hover_pos()
+                .and_then(|pos| self.window_at(pos, bounds))
+        } else {
+            None
+        };
+        draw_dim_mask(
+            painter,
+            bounds,
+            rect.or_else(|| hovered_window.map(|(r, _)| r)),
+            dim_opacity,
+        );
         if let Some(sel_rect) = rect {
             draw_selection_chrome(painter, sel_rect);
             if let Some(px) = self.selection.pixel_rect(
@@ -66,6 +93,14 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
                 let toolbar_id = ui.make_persistent_id("overlay_toolbar");
                 self.show_toolbar(ui, toolbar_id, sel_rect, bounds);
             }
+        } else if let Some((win_rect, win_px)) = hovered_window {
+            painter.rect_stroke(
+                win_rect,
+                0.0,
+                Stroke::new(BORDER_WIDTH, ACCENT),
+                StrokeKind::Inside,
+            );
+            draw_size_pill(painter, bounds, win_rect, win_px.width, win_px.height);
         }
         if self.phase == Phase::Active
             && self.selection.show_loupe()
@@ -79,6 +114,23 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
                 self.screenshot_tex,
             );
         }
+    }
+
+    fn window_at(&self, pos: Pos2, bounds: Rect) -> Option<(Rect, PixelRect)> {
+        let (px, py) = to_pixel_pos(
+            pos,
+            bounds,
+            self.captured.pixel_width,
+            self.captured.pixel_height,
+        )?;
+        let win_px = self.captured.window_at(px, py)?;
+        let win_rect = from_pixel_rect(
+            win_px,
+            bounds,
+            self.captured.pixel_width,
+            self.captured.pixel_height,
+        )?;
+        Some((win_rect, win_px))
     }
 
     fn show_toolbar(&mut self, ui: &Ui, id: Id, sel: Rect, bounds: Rect) {
@@ -206,7 +258,7 @@ fn draw_selection_chrome(painter: &egui::Painter, sel: Rect) {
         sel,
         0.0,
         Stroke::new(BORDER_WIDTH, ACCENT),
-        StrokeKind::Outside,
+        StrokeKind::Inside,
     );
 
     if sel.width() >= 12.0 && sel.height() >= 12.0 {

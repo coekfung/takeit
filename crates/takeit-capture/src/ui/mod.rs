@@ -141,16 +141,21 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
 mod tests {
     use std::sync::mpsc;
 
-    use egui::{Event, Pos2, RawInput, ViewportId, vec2};
+    use egui::{Event, PointerButton, Pos2, RawInput, ViewportId, pos2, vec2};
 
     use super::*;
 
-    fn test_monitor(pixel_width: u32, pixel_height: u32) -> CapturedMonitor {
+    fn test_monitor(
+        pixel_width: u32,
+        pixel_height: u32,
+        windows: Vec<PixelRect>,
+    ) -> CapturedMonitor {
         CapturedMonitor {
             display_id: 1,
             pixel_width,
             pixel_height,
             rgba: vec![0; (pixel_width * pixel_height * 4) as usize],
+            windows,
         }
     }
 
@@ -167,9 +172,13 @@ mod tests {
     fn fade_in_interrupts_smoothly_on_escape_until_cancel() {
         let ctx = egui::Context::default();
         let (tx, rx) = mpsc::channel();
-        let mut overlay = OverlayUi::new(test_monitor(800, 600), TextureId::User(0), move |ev| {
-            let _ = tx.send(ev);
-        });
+        let mut overlay = OverlayUi::new(
+            test_monitor(800, 600, Vec::new()),
+            TextureId::User(0),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
 
         // Initial hidden frame starts transparent.
         ctx.run_ui(frame_input(0.0, vec![]), |ui| overlay.update(ui))
@@ -208,5 +217,74 @@ mod tests {
         ctx.run_ui(frame_input(0.11, vec![]), |ui| overlay.update(ui))
             .drop_without_applying_deltas();
         assert!(matches!(rx.try_recv(), Ok(CaptureEvent::Cancelled)));
+    }
+
+    #[test]
+    fn clicking_hovered_window_locks_selection_for_copy() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let win = PixelRect {
+            x: 100,
+            y: 120,
+            width: 240,
+            height: 180,
+        };
+        let mut overlay = OverlayUi::new(
+            test_monitor(800, 600, vec![win]),
+            TextureId::User(0),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        overlay.start_fade_in();
+
+        let click_pos = pos2(150.0, 160.0);
+        ctx.run_ui(
+            frame_input(0.0, vec![Event::PointerMoved(click_pos)]),
+            |ui| {
+                overlay.update(ui);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(!overlay.selection.has_completed_selection());
+
+        ctx.run_ui(
+            frame_input(
+                0.02,
+                vec![
+                    Event::PointerButton {
+                        pos: click_pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: click_pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            ),
+            |ui| overlay.update(ui),
+        )
+        .drop_without_applying_deltas();
+        assert!(overlay.selection.has_completed_selection());
+
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.run_ui(frame_input(0.05, vec![enter]), |ui| overlay.update(ui))
+            .drop_without_applying_deltas();
+        match rx.try_recv() {
+            Ok(CaptureEvent::Copy(img)) => {
+                assert_eq!((img.width, img.height), (win.width, win.height));
+            }
+            _ => panic!("expected CaptureEvent::Copy matching hovered window"),
+        }
     }
 }

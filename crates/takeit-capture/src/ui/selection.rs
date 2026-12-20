@@ -152,6 +152,11 @@ impl SelectionState {
         }
     }
 
+    pub(super) fn select(&mut self, rect: Rect) {
+        self.rect = Some(rect);
+        self.drag = None;
+    }
+
     pub(super) fn begin_drag(&mut self, pos: Pos2, bounds: Rect) {
         let pos = clamp_pos(pos, bounds);
         match (self.rect, self.hit_test(pos)) {
@@ -244,6 +249,49 @@ fn resize_rect(anchor: Rect, handle: Handle, pos: Pos2) -> Rect {
     }
 }
 
+pub(super) fn to_pixel_pos(
+    pos: Pos2,
+    bounds: Rect,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<(u32, u32)> {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 || pixel_width == 0 || pixel_height == 0 {
+        return None;
+    }
+    let scale_x = pixel_width as f32 / bounds.width();
+    let scale_y = pixel_height as f32 / bounds.height();
+    let px = ((pos.x - bounds.min.x) * scale_x)
+        .floor()
+        .clamp(0.0, (pixel_width - 1) as f32) as u32;
+    let py = ((pos.y - bounds.min.y) * scale_y)
+        .floor()
+        .clamp(0.0, (pixel_height - 1) as f32) as u32;
+    Some((px, py))
+}
+
+pub(super) fn from_pixel_rect(
+    rect: PixelRect,
+    bounds: Rect,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Option<Rect> {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 || pixel_width == 0 || pixel_height == 0 {
+        return None;
+    }
+    let inv_x = bounds.width() / pixel_width as f32;
+    let inv_y = bounds.height() / pixel_height as f32;
+    Some(Rect::from_min_max(
+        pos2(
+            bounds.min.x + rect.x as f32 * inv_x,
+            bounds.min.y + rect.y as f32 * inv_y,
+        ),
+        pos2(
+            bounds.min.x + (rect.x + rect.width) as f32 * inv_x,
+            bounds.min.y + (rect.y + rect.height) as f32 * inv_y,
+        ),
+    ))
+}
+
 fn to_pixel_rect(
     rect: Rect,
     bounds: Rect,
@@ -284,6 +332,32 @@ fn to_pixel_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_logical_cursor_and_round_trips_pixel_rect_on_retina() {
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1470.0, 956.0));
+        assert_eq!(
+            to_pixel_pos(pos2(0.0, 0.0), bounds, 2940, 1912),
+            Some((0, 0))
+        );
+        assert_eq!(
+            to_pixel_pos(pos2(100.25, 50.75), bounds, 2940, 1912),
+            Some((200, 101))
+        );
+        assert_eq!(
+            to_pixel_pos(pos2(1470.0, 956.0), bounds, 2940, 1912),
+            Some((2939, 1911))
+        );
+
+        let px = PixelRect {
+            x: 201,
+            y: 103,
+            width: 801,
+            height: 499,
+        };
+        let logical = from_pixel_rect(px, bounds, 2940, 1912).unwrap();
+        assert_eq!(to_pixel_rect(logical, bounds, 2940, 1912), Some(px));
+    }
 
     #[test]
     fn maps_logical_selection_to_retina_pixels() {
