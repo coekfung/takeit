@@ -9,7 +9,7 @@ mod metal;
 mod runtime;
 
 #[cfg(all(feature = "runtime", target_os = "windows"))]
-pub use d3d11::{D3d11Gpu, D3d11Target};
+pub use d3d11::{D3d11Gpu, D3d11Target, DeviceCache};
 #[cfg(all(feature = "runtime", target_os = "macos"))]
 pub use metal::MetalGpu;
 #[cfg(feature = "runtime")]

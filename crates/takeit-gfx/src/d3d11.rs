@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 
 use anyhow::{Context, Result, bail};
@@ -45,13 +44,6 @@ use crate::{
 
 const MIN_STREAM_BUFFER_BYTES: usize = 4096;
 
-type DeviceCache = Option<(ID3D11Device, ID3D11DeviceContext)>;
-
-thread_local! {
-    /// Device reused by later sessions on the same thread.
-    static DEVICE_CACHE: RefCell<DeviceCache> = const { RefCell::new(None) };
-}
-
 pub struct D3d11Target {
     _target: IDCompositionTarget,
     surface: IDCompositionSurface,
@@ -64,17 +56,30 @@ struct D3d11Device {
     context: ID3D11DeviceContext,
 }
 
-impl D3d11Device {
-    fn acquire(cache: &mut DeviceCache) -> Result<Self> {
-        if let Some((device, context)) = cache.clone() {
+#[derive(Default)]
+pub struct DeviceCache {
+    cached: Option<(ID3D11Device, ID3D11DeviceContext)>,
+}
+
+impl DeviceCache {
+    pub fn prewarmed() -> Self {
+        let mut cache = Self::default();
+        if let Err(err) = cache.acquire() {
+            tracing::warn!("failed to prewarm D3D11 device: {err:#}");
+        }
+        cache
+    }
+
+    fn acquire(&mut self) -> Result<D3d11Device> {
+        if let Some((device, context)) = self.cached.clone() {
             match unsafe { device.GetDeviceRemovedReason() } {
                 Ok(()) => {
                     tracing::trace!("reusing D3D11 device");
-                    return Ok(Self { device, context });
+                    return Ok(D3d11Device { device, context });
                 }
                 Err(err) => {
                     tracing::warn!("recreating lost D3D11 device: {err}");
-                    *cache = None;
+                    self.cached = None;
                 }
             }
         }
@@ -99,10 +104,10 @@ impl D3d11Device {
         let device = device.context("D3D11 device missing")?;
         let context = context.context("D3D11 context missing")?;
         if device.cast::<IDXGIDevice3>().is_ok() {
-            *cache = Some((device.clone(), context.clone()));
+            self.cached = Some((device.clone(), context.clone()));
         }
         tracing::trace!("created D3D11 hardware device");
-        Ok(Self { device, context })
+        Ok(D3d11Device { device, context })
     }
 }
 
@@ -178,8 +183,8 @@ impl Drop for D3d11Gpu {
 }
 
 impl D3d11Gpu {
-    pub fn new() -> Result<Self> {
-        let gpu = DEVICE_CACHE.with_borrow_mut(D3d11Device::acquire)?;
+    pub fn new(cache: &mut DeviceCache) -> Result<Self> {
+        let gpu = cache.acquire()?;
         let device = &gpu.device;
 
         let dxgi_device: IDXGIDevice = device.cast().context("failed to query IDXGIDevice")?;
