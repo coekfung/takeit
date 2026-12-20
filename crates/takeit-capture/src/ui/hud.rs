@@ -171,11 +171,8 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                         ui.horizontal(|ui| {
-                            if icon_button(ui, false, draw_copy_icon).clicked() {
-                                self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image));
-                            }
-                            if icon_button(ui, false, draw_save_icon).clicked() {
-                                self.finish_crop(bounds, |image, _| CaptureEvent::Save(image));
+                            if icon_button(ui, true, draw_cancel_icon).clicked() {
+                                self.begin_cancel(ui);
                             }
                             if icon_button(ui, false, draw_pin_icon).clicked() {
                                 let display_id = self.captured.display_id;
@@ -190,9 +187,11 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
                                     })
                                 });
                             }
-                            toolbar_divider(ui);
-                            if icon_button(ui, true, draw_cancel_icon).clicked() {
-                                self.begin_cancel(ui);
+                            if icon_button(ui, false, draw_save_icon).clicked() {
+                                self.finish_crop(bounds, |image, _| CaptureEvent::Save(image));
+                            }
+                            if icon_button(ui, false, draw_copy_icon).clicked() {
+                                self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image));
                             }
                         });
                     });
@@ -240,17 +239,6 @@ fn icon_button(
     };
     draw_icon(ui.painter(), rect.center(), icon_color);
     response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn toolbar_divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(7.0, BTN_SIZE.y), Sense::hover());
-    ui.painter().line_segment(
-        [
-            pos2(rect.center().x, rect.min.y + 4.0),
-            pos2(rect.center().x, rect.max.y - 4.0),
-        ],
-        Stroke::new(1.0, HUD_BORDER),
-    );
 }
 
 fn draw_selection_chrome(painter: &egui::Painter, sel: Rect) {
