@@ -1,0 +1,558 @@
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use anyhow::{Context, Result};
+use takeit_gfx::{D3d11Gpu, D3d11Target};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory, IDXGIOutput};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Interface, PCWSTR};
+
+use crate::{
+    CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayDesc, OverlayEvent,
+    OverlayHandler,
+};
+
+const WM_OVERLAY_VSYNC: u32 = WM_APP + 1;
+
+pub(crate) struct Control<'a> {
+    state: &'a WindowState,
+}
+
+impl Control<'_> {
+    pub(crate) fn set_cursor(&self, icon: CursorIcon) {
+        self.state.set_cursor(icon);
+    }
+
+    pub(crate) fn request_redraw(&self) {
+        self.state.request_redraw();
+    }
+
+    pub(crate) fn close(&self) {
+        self.state.closed.set(true);
+    }
+}
+
+pub(crate) struct Pending {
+    hwnd: HWND,
+    scale_factor: f32,
+    target: Option<D3d11Target>,
+    output: Option<IDXGIOutput>,
+    cursor: Cell<HCURSOR>,
+}
+
+impl Pending {
+    pub(crate) fn new(desc: OverlayDesc, gpu: &D3d11Gpu) -> Result<Self> {
+        let hwnd = create_overlay_hwnd(desc)?;
+        let target = match gpu.create_target(hwnd, desc.pixel_width, desc.pixel_height) {
+            Ok(target) => target,
+            Err(err) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(err);
+            }
+        };
+        let output = find_output(gpu.device(), desc);
+        Ok(Self {
+            hwnd,
+            scale_factor: desc.normalized_scale(),
+            target: Some(target),
+            output,
+            cursor: Cell::new(load_cursor(CursorIcon::Crosshair)),
+        })
+    }
+
+    pub(crate) fn target(&self) -> &D3d11Target {
+        self.target
+            .as_ref()
+            .expect("pending overlay missing target")
+    }
+
+    pub(crate) fn set_cursor(&self, icon: CursorIcon) {
+        self.cursor.set(load_cursor(icon));
+    }
+
+    pub(crate) fn show(mut self, handler: Box<dyn OverlayHandler>) -> Window {
+        let hwnd = std::mem::take(&mut self.hwnd);
+        let target = self.target.take();
+        let output = self.output.take();
+        let pacer = VsyncPacer::new(output, hwnd);
+        let state = Box::into_raw(Box::new(WindowState {
+            hwnd,
+            scale_factor: self.scale_factor,
+            pacer,
+            target,
+            handler: RefCell::new(Some(handler)),
+            tracking_mouse: Cell::new(false),
+            cursor: Cell::new(self.cursor.get()),
+            closed: Cell::new(false),
+        }));
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+        Window { hwnd, state }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.target.take();
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+pub(crate) struct Window {
+    hwnd: HWND,
+    state: *mut WindowState,
+}
+
+impl Window {
+    pub(crate) fn set_cursor(&self, icon: CursorIcon) {
+        unsafe { &*self.state }.set_cursor(icon);
+    }
+
+    pub(crate) fn request_redraw(&self) {
+        unsafe { &*self.state }.request_redraw();
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+        }
+        let mut state = unsafe { Box::from_raw(self.state) };
+        // Stop VSync before destroying the window and drop the DirectComposition target
+        // before dropping the handler (which owns the D3D11Gpu that commits and trims).
+        state.pacer.stop();
+        state.target.take();
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        state.handler.borrow_mut().take();
+    }
+}
+
+struct WindowState {
+    hwnd: HWND,
+    scale_factor: f32,
+    pacer: VsyncPacer,
+    target: Option<D3d11Target>,
+    handler: RefCell<Option<Box<dyn OverlayHandler>>>,
+    tracking_mouse: Cell<bool>,
+    cursor: Cell<HCURSOR>,
+    closed: Cell<bool>,
+}
+
+impl WindowState {
+    fn set_cursor(&self, icon: CursorIcon) {
+        let cursor = load_cursor(icon);
+        self.cursor.set(cursor);
+        if !self.closed.get() {
+            unsafe { SetCursor(Some(cursor)) };
+        }
+    }
+
+    fn request_redraw(&self) {
+        if !self.closed.get() {
+            self.pacer.request_redraw();
+        }
+    }
+
+    fn dispatch_event(&self, event: OverlayEvent) {
+        if self.closed.get() {
+            return;
+        }
+        if let Ok(mut guard) = self.handler.try_borrow_mut()
+            && let Some(handler) = guard.as_deref_mut()
+        {
+            let ctx = OverlayControl {
+                inner: Control { state: self },
+            };
+            handler.on_event(&ctx, event);
+        }
+        if self.closed.get() {
+            self.hide_and_stop();
+        }
+    }
+
+    fn dispatch_redraw(&self) {
+        if self.closed.get() {
+            return;
+        }
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        if let Ok(mut guard) = self.handler.try_borrow_mut()
+            && let Some(handler) = guard.as_deref_mut()
+        {
+            let ctx = OverlayControl {
+                inner: Control { state: self },
+            };
+            handler.on_redraw(&ctx, target);
+        }
+        if self.closed.get() {
+            self.hide_and_stop();
+        }
+    }
+
+    fn hide_and_stop(&self) {
+        self.pacer.stop();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+struct VsyncState {
+    armed: bool,
+    stopped: bool,
+}
+
+struct VsyncPacer {
+    state: Arc<(Mutex<VsyncState>, Condvar)>,
+}
+
+impl VsyncPacer {
+    fn new(output: Option<IDXGIOutput>, hwnd: HWND) -> Self {
+        let state = Arc::new((
+            Mutex::new(VsyncState {
+                armed: false,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let hwnd_raw = hwnd.0 as isize;
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            loop {
+                {
+                    let mut st = lock.lock().expect("vsync mutex poisoned");
+                    while !st.armed && !st.stopped {
+                        st = cvar.wait(st).expect("vsync mutex poisoned");
+                    }
+                    if st.stopped {
+                        return;
+                    }
+                }
+                let waited = match &output {
+                    Some(out) => unsafe { out.WaitForVBlank() }.is_ok(),
+                    None => false,
+                };
+                if !waited {
+                    let _ = unsafe { DwmFlush() };
+                }
+                let mut st = lock.lock().expect("vsync mutex poisoned");
+                if st.stopped {
+                    return;
+                }
+                st.armed = false;
+                let target_hwnd = HWND(hwnd_raw as *mut c_void);
+                if unsafe {
+                    PostMessageW(Some(target_hwnd), WM_OVERLAY_VSYNC, WPARAM(0), LPARAM(0))
+                }
+                .is_err()
+                {
+                    st.stopped = true;
+                    return;
+                }
+            }
+        });
+        Self { state }
+    }
+
+    fn request_redraw(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("vsync mutex poisoned");
+        if !st.armed && !st.stopped {
+            st.armed = true;
+            cvar.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("vsync mutex poisoned");
+        st.stopped = true;
+        cvar.notify_one();
+    }
+}
+
+impl Drop for VsyncPacer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn create_overlay_hwnd(desc: OverlayDesc) -> Result<HWND> {
+    let class_name = to_wide("TakeItOverlayWindow");
+    let title = to_wide("TakeIt");
+    let hinstance =
+        unsafe { GetModuleHandleW(None) }.context("failed to acquire Win32 module handle")?;
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            desc.x,
+            desc.y,
+            desc.pixel_width as i32,
+            desc.pixel_height as i32,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .context("failed to create Win32 overlay window")?;
+
+    unsafe {
+        if let Err(err) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            std::ptr::from_ref(&TRUE).cast(),
+            size_of_val(&TRUE) as u32,
+        ) {
+            tracing::warn!("failed to disable overlay transitions: {err}");
+        }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&DWMWCP_DONOTROUND).cast(),
+            size_of_val(&DWMWCP_DONOTROUND) as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+
+    Ok(hwnd)
+}
+
+fn find_output(device: &ID3D11Device, desc: OverlayDesc) -> Option<IDXGIOutput> {
+    let pt = POINT {
+        x: desc.x + (desc.pixel_width as i32) / 2,
+        y: desc.y + (desc.pixel_height as i32) / 2,
+    };
+    let hmonitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    let factory: IDXGIFactory = unsafe { adapter.GetParent() }.ok()?;
+    let mut adapter_idx = 0;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters(adapter_idx) } {
+        let mut output_idx = 0;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            if let Ok(output_desc) = unsafe { output.GetDesc() }
+                && output_desc.Monitor == hmonitor
+            {
+                return Some(output);
+            }
+            output_idx += 1;
+        }
+        adapter_idx += 1;
+    }
+    None
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let state = unsafe { &*ptr };
+
+    if state.closed.get() {
+        return match msg {
+            WM_CLOSE | WM_OVERLAY_VSYNC => LRESULT(0),
+            WM_PAINT => {
+                unsafe {
+                    let _ = ValidateRect(Some(hwnd), None);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        };
+    }
+
+    match msg {
+        WM_CLOSE => {
+            state.dispatch_event(OverlayEvent::CloseRequested);
+            LRESULT(0)
+        }
+        WM_OVERLAY_VSYNC => {
+            state.dispatch_redraw();
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == 1 {
+                unsafe { SetCursor(Some(state.cursor.get())) };
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            state.dispatch_event(OverlayEvent::Focused(msg == WM_SETFOCUS));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !state.tracking_mouse.replace(true) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            let (x, y) = unpack_pos(lparam, state.scale_factor);
+            state.dispatch_event(OverlayEvent::PointerMoved { x, y });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.tracking_mouse.set(false);
+            state.dispatch_event(OverlayEvent::PointerLeft);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let pressed = msg == WM_LBUTTONDOWN;
+            unsafe {
+                if pressed {
+                    SetCapture(hwnd);
+                } else {
+                    let _ = ReleaseCapture();
+                }
+            }
+            emit_button(state, lparam, MouseButton::Left, pressed);
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP => {
+            emit_button(state, lparam, MouseButton::Right, msg == WM_RBUTTONDOWN);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let key = if vk == VK_ESCAPE.0 {
+                Key::Escape
+            } else if vk == VK_RETURN.0 {
+                Key::Enter
+            } else {
+                return LRESULT(0);
+            };
+            state.dispatch_event(OverlayEvent::KeyDown {
+                key,
+                repeat: (lparam.0 & (1 << 30)) != 0,
+                modifiers: current_modifiers(),
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn emit_button(state: &WindowState, lparam: LPARAM, button: MouseButton, pressed: bool) {
+    let (x, y) = unpack_pos(lparam, state.scale_factor);
+    state.dispatch_event(OverlayEvent::MouseButton {
+        button,
+        pressed,
+        x,
+        y,
+        modifiers: current_modifiers(),
+    });
+}
+
+fn current_modifiers() -> Modifiers {
+    let down = |vk: u16| unsafe { GetKeyState(i32::from(vk)) } < 0;
+    Modifiers {
+        shift: down(VK_SHIFT.0),
+        ctrl: down(VK_CONTROL.0),
+        alt: down(VK_MENU.0),
+        command: down(VK_LWIN.0) || down(VK_RWIN.0),
+    }
+}
+
+/// Convert signed client pixels to logical points. Drags can extend past the window edges.
+fn unpack_pos(lparam: LPARAM, scale_factor: f32) -> (f32, f32) {
+    let raw_x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    (raw_x / scale_factor, raw_y / scale_factor)
+}
+
+fn load_cursor(icon: CursorIcon) -> HCURSOR {
+    let id = match icon {
+        CursorIcon::Crosshair => IDC_CROSS,
+        CursorIcon::PointingHand => IDC_HAND,
+        CursorIcon::Grab | CursorIcon::Grabbing => IDC_SIZEALL,
+        CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+        CursorIcon::ResizeVertical => IDC_SIZENS,
+        CursorIcon::ResizeNwSe => IDC_SIZENWSE,
+        CursorIcon::ResizeNeSw => IDC_SIZENESW,
+        CursorIcon::Default => IDC_ARROW,
+    };
+    unsafe { LoadCursorW(None, id) }.unwrap_or_default()
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
