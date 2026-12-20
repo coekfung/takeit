@@ -1,11 +1,11 @@
 #[cfg(target_os = "macos")]
 use crate::macos::NativeLoop;
 #[cfg(target_os = "macos")]
-pub use crate::macos::{log_dir, open_dir, show_error};
+pub use crate::macos::{launch_at_login, log_dir, open_dir, set_launch_at_login, show_error};
 #[cfg(target_os = "windows")]
 use crate::windows::NativeLoop;
 #[cfg(target_os = "windows")]
-pub use crate::windows::{log_dir, open_dir, show_error};
+pub use crate::windows::{launch_at_login, log_dir, open_dir, set_launch_at_login, show_error};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit currently supports macOS and Windows");

@@ -2,6 +2,7 @@
 capture = "Capture"
 open_save_dir = "Open Screenshots Folder"
 open_config_dir = "Open Config Folder"
+launch_at_login = "Launch at Login"
 restart = "Restart"
 quit = "Quit"
 

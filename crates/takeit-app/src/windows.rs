@@ -1,12 +1,17 @@
 use std::cell::Cell;
-use std::ffi::{OsStr, c_void};
+use std::env;
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -20,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "TakeIt";
 
 thread_local! {
     static WAKE: Cell<Option<fn()>> = const { Cell::new(None) };
@@ -125,6 +132,87 @@ unsafe extern "system" fn message_wnd_proc(
 pub fn log_dir() -> Result<PathBuf> {
     let local_data = dirs::data_local_dir().context("failed to determine local data directory")?;
     Ok(local_data.join("takeit").join("logs"))
+}
+
+pub fn launch_at_login() -> bool {
+    let subkey = to_wide(OsStr::new(RUN_SUBKEY));
+    let name = to_wide(OsStr::new(RUN_VALUE));
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    }
+    .is_ok()
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    let subkey = to_wide(OsStr::new(RUN_SUBKEY));
+    let name = to_wide(OsStr::new(RUN_VALUE));
+
+    if enabled {
+        let exe = env::current_exe().context("failed to determine current executable path")?;
+        let mut cmd = OsString::from("\"");
+        cmd.push(exe.as_os_str());
+        cmd.push("\"");
+        let wide = to_wide(&cmd);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * size_of::<u16>())
+        };
+
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        }
+        .ok()
+        .context("failed to open Windows startup registry key")?;
+        let res = unsafe { RegSetValueExW(hkey, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        res.ok()
+            .context("failed to enable launch at login in Windows registry")
+    } else {
+        let mut hkey = HKEY::default();
+        let open = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        open.ok()
+            .context("failed to open Windows startup registry key")?;
+        let res = unsafe { RegDeleteValueW(hkey, PCWSTR(name.as_ptr())) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if res == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        res.ok()
+            .context("failed to disable launch at login in Windows registry")
+    }
 }
 
 pub fn open_dir(path: &Path) -> Result<()> {

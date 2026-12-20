@@ -84,6 +84,7 @@ impl App {
                 TrayAction::Capture => self.start_capture(proxy),
                 TrayAction::OpenSaveDir => self.open_save_dir(),
                 TrayAction::OpenConfigDir => open_config_dir(),
+                TrayAction::ToggleLaunchAtLogin => self.toggle_launch_at_login(),
                 TrayAction::Restart => self.exit(control, ExitAction::Restart),
                 TrayAction::Quit => self.exit(control, ExitAction::Quit),
             },
@@ -126,7 +127,7 @@ impl App {
         self.hotkeys = Some(hotkeys);
 
         let tray_proxy = proxy.clone();
-        match Tray::new(&shortcuts, move |action| {
+        match Tray::new(&shortcuts, platform::launch_at_login(), move |action| {
             tray_proxy.send_event(AppEvent::Tray(action));
         }) {
             Ok(tray) => {
@@ -238,6 +239,20 @@ impl App {
             .and_then(|()| platform::open_dir(&self.config.save_dir));
         if let Err(err) = result {
             error!("failed to open screenshots folder: {err:#}");
+        }
+    }
+
+    fn toggle_launch_at_login(&mut self) {
+        let target = !platform::launch_at_login();
+        match platform::set_launch_at_login(target) {
+            Ok(()) => info!(
+                enabled = platform::launch_at_login(),
+                "updated launch at login"
+            ),
+            Err(err) => error!("{err:#}"),
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_launch_at_login(platform::launch_at_login());
         }
     }
 

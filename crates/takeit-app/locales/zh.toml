@@ -2,6 +2,7 @@
 capture = "截图"
 open_save_dir = "打开截图文件夹"
 open_config_dir = "打开配置文件夹"
+launch_at_login = "开机自启动"
 restart = "重启"
 quit = "退出"
 

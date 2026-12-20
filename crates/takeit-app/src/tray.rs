@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use rust_i18n::t;
 use tracing::warn;
 use tray_icon::menu::accelerator::Accelerator;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,27 +12,37 @@ pub enum TrayAction {
     Capture,
     OpenSaveDir,
     OpenConfigDir,
+    ToggleLaunchAtLogin,
     Restart,
     Quit,
 }
 
 pub struct Tray {
     _icon: TrayIcon,
+    launch_at_login: CheckMenuItem,
 }
 
 impl Tray {
     pub fn new(
         shortcuts: &[(TrayAction, &str)],
+        launch_at_login_enabled: bool,
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<Self> {
         let capture = MenuItem::new(t!("tray.capture"), true, None);
         let open_save_dir = MenuItem::new(t!("tray.open_save_dir"), true, None);
         let open_config_dir = MenuItem::new(t!("tray.open_config_dir"), true, None);
+        let launch_at_login = CheckMenuItem::new(
+            t!("tray.launch_at_login"),
+            true,
+            launch_at_login_enabled,
+            None,
+        );
         let restart = MenuItem::new(t!("tray.restart"), true, None);
         let quit = MenuItem::new(t!("tray.quit"), true, None);
         let capture_id = capture.id().clone();
         let open_save_dir_id = open_save_dir.id().clone();
         let open_config_dir_id = open_config_dir.id().clone();
+        let launch_at_login_id = launch_at_login.id().clone();
         let restart_id = restart.id().clone();
         let quit_id = quit.id().clone();
 
@@ -40,6 +50,8 @@ impl Tray {
             &capture,
             &open_save_dir,
             &open_config_dir,
+            &PredefinedMenuItem::separator(),
+            &launch_at_login,
             &PredefinedMenuItem::separator(),
             &restart,
             &quit,
@@ -55,6 +67,7 @@ impl Tray {
                 TrayAction::Capture => &capture,
                 TrayAction::OpenSaveDir => &open_save_dir,
                 TrayAction::OpenConfigDir => &open_config_dir,
+                TrayAction::ToggleLaunchAtLogin => continue,
                 TrayAction::Restart => &restart,
                 TrayAction::Quit => &quit,
             };
@@ -77,6 +90,8 @@ impl Tray {
                 TrayAction::OpenSaveDir
             } else if event.id == open_config_dir_id {
                 TrayAction::OpenConfigDir
+            } else if event.id == launch_at_login_id {
+                TrayAction::ToggleLaunchAtLogin
             } else if event.id == restart_id {
                 TrayAction::Restart
             } else if event.id == quit_id {
@@ -99,7 +114,12 @@ impl Tray {
 
         Ok(Self {
             _icon: builder.build().context("failed to register tray icon")?,
+            launch_at_login,
         })
+    }
+
+    pub fn set_launch_at_login(&self, enabled: bool) {
+        self.launch_at_login.set_checked(enabled);
     }
 }
 
