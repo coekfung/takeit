@@ -1,0 +1,14 @@
+[package]
+name = "takeit-egui"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal egui renderer on top of takeit-gfx"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+egui = { version = "0.38", default-features = false }
+takeit-gfx = { path = "../takeit-gfx" }
+
+[build-dependencies]
+takeit-gfx = { path = "../takeit-gfx", default-features = false, features = ["build"] }
