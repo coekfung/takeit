@@ -27,11 +27,8 @@ pub fn init(level: LogLevel, dir: &Path) -> Result<WorkerGuard> {
         LogLevel::Error => "error",
         _ => "warn",
     };
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!(
-            "takeit={lvl},takeit_app={lvl},takeit_capture={lvl},takeit_overlay={lvl},takeit_pin={lvl},takeit_egui={lvl},takeit_gfx={lvl},{default_other}"
-        ))
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("takeit={lvl},{default_other}")));
 
     let file_layer = fmt::layer().with_ansi(false).with_writer(file_writer);
     let stderr_layer = cfg!(debug_assertions).then(|| fmt::layer().with_writer(io::stderr));
