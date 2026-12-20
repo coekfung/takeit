@@ -5,7 +5,6 @@ use dispatch2::DispatchData;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction,
@@ -80,34 +79,6 @@ impl MetalGpu {
 
     pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
-    }
-
-    /// Zero-copy import of a BGRA `IOSurface` as a shader-readable texture.
-    pub fn import_iosurface(&mut self, surface: &IOSurfaceRef) -> Result<TextureId> {
-        let width = surface.width();
-        let height = surface.height();
-        if width == 0 || height == 0 {
-            bail!("cannot import empty IOSurface");
-        }
-        let desc = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::BGRA8Unorm,
-                width,
-                height,
-                false,
-            )
-        };
-        desc.setUsage(MTLTextureUsage::ShaderRead);
-        let texture = self
-            .device
-            .newTextureWithDescriptor_iosurface_plane(&desc, surface, 0)
-            .context("failed to bind IOSurface as Metal texture")?;
-        Ok(TextureId(self.textures.insert(MetalTexture {
-            texture,
-            width: u32::try_from(width).context("IOSurface width overflow")?,
-            height: u32::try_from(height).context("IOSurface height overflow")?,
-            format: PixelFormat::Bgra8Unorm,
-        })))
     }
 }
 

@@ -1981,7 +1981,6 @@ dependencies = [
  "dispatch2",
  "objc2",
  "objc2-foundation",
- "objc2-io-surface",
 ]
 
 [[package]]
@@ -2848,7 +2847,6 @@ dependencies = [
  "dispatch2",
  "objc2",
  "objc2-foundation",
- "objc2-io-surface",
  "objc2-metal",
  "objc2-quartz-core",
  "tracing",

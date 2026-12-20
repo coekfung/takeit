@@ -41,17 +41,6 @@ pub struct PinLabels {
     pub close: String,
 }
 
-impl Default for PinLabels {
-    fn default() -> Self {
-        Self {
-            copy: "Copy".into(),
-            save: "Save".into(),
-            reset_size: "Actual Size".into(),
-            close: "Close".into(),
-        }
-    }
-}
-
 pub struct PinDesc<'a> {
     pub width: u32,
     pub height: u32,
