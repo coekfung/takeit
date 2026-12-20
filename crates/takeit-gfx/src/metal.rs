@@ -1,6 +1,7 @@
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, anyhow, bail};
+use dispatch2::DispatchData;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -123,11 +124,11 @@ impl Gpu for MetalGpu {
     type Pass<'a> = MetalPass<'a>;
 
     fn create_shader(&mut self, desc: ShaderDesc<'_>) -> Result<ShaderId> {
-        let source = NSString::from_str(desc.program.source);
+        let data = DispatchData::from_bytes(desc.program.metallib);
         let library = self
             .device
-            .newLibraryWithSource_options_error(&source, None)
-            .map_err(|err| anyhow!("failed to compile Metal shader: {err}"))?;
+            .newLibraryWithData_error(&data)
+            .map_err(|err| anyhow!("failed to load Metal shader library: {err}"))?;
         let vs = library
             .newFunctionWithName(&NSString::from_str(desc.program.vs_entry))
             .with_context(|| format!("missing Metal vertex function {}", desc.program.vs_entry))?;

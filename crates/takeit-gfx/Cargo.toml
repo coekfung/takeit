@@ -10,23 +10,24 @@ default = ["runtime"]
 runtime = [
     "dep:anyhow",
     "dep:tracing",
+    "dep:dispatch2",
     "dep:objc2",
     "dep:objc2-foundation",
     "dep:objc2-io-surface",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
     "dep:windows",
-    "windows?/Win32_Foundation",
-    "windows?/Win32_Graphics_Direct3D",
-    "windows?/Win32_Graphics_Direct3D11",
-    "windows?/Win32_Graphics_DirectComposition",
-    "windows?/Win32_Graphics_Dxgi",
-    "windows?/Win32_Graphics_Dxgi_Common",
+    "windows/Win32_Foundation",
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D11",
+    "windows/Win32_Graphics_DirectComposition",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_Graphics_Dxgi_Common",
 ]
 build = [
     "dep:windows",
-    "windows?/Win32_Graphics_Direct3D",
-    "windows?/Win32_Graphics_Direct3D_Fxc",
+    "windows/Win32_Graphics_Direct3D",
+    "windows/Win32_Graphics_Direct3D_Fxc",
 ]
 
 [dependencies]
@@ -34,6 +35,10 @@ anyhow = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, optional = true, features = [
+    "std",
+    "block2",
+] }
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", default-features = false, optional = true, features = [
     "std",
@@ -65,6 +70,7 @@ objc2-metal = { version = "0.3", default-features = false, optional = true, feat
     "MTLTexture",
     "MTLTypes",
     "MTLVertexDescriptor",
+    "dispatch2",
     "objc2-io-surface",
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, optional = true, features = [

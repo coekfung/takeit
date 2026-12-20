@@ -36,12 +36,7 @@ pub struct EguiRenderer {
 impl EguiRenderer {
     pub fn new<G: Gpu>(gpu: &mut G) -> Result<Self> {
         let shader = gpu.create_shader(ShaderDesc {
-            program: shader_program!(
-                name: "egui",
-                metal: "shaders/egui.metal",
-                vs: "egui_vs",
-                fs: "egui_fs",
-            ),
+            program: shader_program!(name: "egui", vs: "egui_vs", fs: "egui_fs"),
             uniforms: &[UniformBlockDesc {
                 stage: ShaderStage::Vertex,
                 slot: 0,

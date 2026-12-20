@@ -232,7 +232,7 @@ pub struct UniformBlockDesc {
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderProgram<'a> {
-    pub source: &'a str,
+    pub metallib: &'a [u8],
     pub vs_entry: &'a str,
     pub fs_entry: &'a str,
 }
@@ -244,30 +244,24 @@ pub struct ShaderProgram<'a> {
     pub ps_dxbc: &'a [u8],
 }
 
-/// Build a platform-native [`ShaderProgram`] without `#[cfg]` boilerplate at call sites.
-///
-/// On macOS this embeds the Metal shader source at `metal`. On Windows it embeds
-/// `<name>.vs.dxbc` and `<name>.ps.dxbc` generated in `OUT_DIR` by `build.rs`.
+/// Embed a precompiled platform-native [`ShaderProgram`] generated in `OUT_DIR` by `build::compile_shaders`.
 #[cfg(target_os = "macos")]
 #[macro_export]
 macro_rules! shader_program {
-    (name: $name:literal, metal: $metal_path:literal, vs: $vs:literal, fs: $fs:literal $(,)?) => {
+    (name: $name:literal, vs: $vs:literal, fs: $fs:literal $(,)?) => {
         $crate::ShaderProgram {
-            source: include_str!($metal_path),
+            metallib: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".metallib")),
             vs_entry: $vs,
             fs_entry: $fs,
         }
     };
 }
 
-/// Build a platform-native [`ShaderProgram`] without `#[cfg]` boilerplate at call sites.
-///
-/// On macOS this embeds the Metal shader source at `metal`. On Windows it embeds
-/// `<name>.vs.dxbc` and `<name>.ps.dxbc` generated in `OUT_DIR` by `build.rs`.
+/// Embed a precompiled platform-native [`ShaderProgram`] generated in `OUT_DIR` by `build::compile_shaders`.
 #[cfg(target_os = "windows")]
 #[macro_export]
 macro_rules! shader_program {
-    (name: $name:literal, metal: $metal_path:literal, vs: $vs:literal, fs: $fs:literal $(,)?) => {
+    (name: $name:literal, vs: $vs:literal, fs: $fs:literal $(,)?) => {
         $crate::ShaderProgram {
             vs_dxbc: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".vs.dxbc")),
             ps_dxbc: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".ps.dxbc")),

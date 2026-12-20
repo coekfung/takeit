@@ -1,7 +1,8 @@
-/// Descriptor of a shader pair whose Windows HLSL is precompiled to DXBC at build time.
+/// Descriptor of a shader pair precompiled at build time into target-native bytecode.
 #[derive(Clone, Copy, Debug)]
 pub struct ShaderSpec<'a> {
     pub name: &'a str,
+    pub metal: &'a str,
     pub hlsl: &'a str,
     pub vs_entry: &'a str,
     pub fs_entry: &'a str,
@@ -9,15 +10,59 @@ pub struct ShaderSpec<'a> {
 
 /// Precompile shaders for the active target into `OUT_DIR` for `shader_program!`.
 ///
-/// On Windows targets each HLSL file is compiled into `<name>.vs.dxbc` and `<name>.ps.dxbc`.
-/// On macOS targets this is a no-op because MSL sources are embedded directly.
+/// - On macOS targets each MSL file is compiled into `<name>.metallib`.
+/// - On Windows targets each HLSL file is compiled into `<name>.vs.dxbc` and `<name>.ps.dxbc`.
 pub fn compile_shaders(shaders: &[ShaderSpec<'_>]) {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        macos_metal::compile_all(shaders);
+    }
     #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_fxc::compile_all(shaders);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = shaders;
+}
+
+#[cfg(target_os = "macos")]
+mod macos_metal {
+    use std::env;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::ShaderSpec;
+
+    const DEFAULT_DEPLOYMENT_TARGET: &str = "15.0";
+
+    pub(super) fn compile_all(shaders: &[ShaderSpec<'_>]) {
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        let deploy = env::var("MACOSX_DEPLOYMENT_TARGET")
+            .unwrap_or_else(|_| DEFAULT_DEPLOYMENT_TARGET.to_string());
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR missing"));
+
+        for spec in shaders {
+            println!("cargo:rerun-if-changed={}", spec.metal);
+            let out_path = out_dir.join(format!("{}.metallib", spec.name));
+            let output = Command::new("xcrun")
+                .args(["--no-cache", "-sdk", "macosx", "metal", "-O2"])
+                .arg(format!("-mmacos-version-min={deploy}"))
+                .arg(spec.metal)
+                .arg("-o")
+                .arg(&out_path)
+                .output()
+                .unwrap_or_else(|err| {
+                    panic!("failed to invoke xcrun metal for {}: {err}", spec.metal)
+                });
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                panic!(
+                    "Metal shader compile failed for {} ({}): {stderr}",
+                    spec.metal, output.status
+                );
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
