@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Verify Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read and verify version
+        id: meta
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}"
+            exit 1
+          fi
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-15
+          - platform: windows-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+      - name: Ensure Metal Toolchain
+        if: runner.os == 'macOS'
+        run: xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cargo packager --release --packages takeit --formats app --binaries-dir target/release --out-dir dist
+          codesign --force --deep --sign - --timestamp=none dist/TakeIt.app
+          mkdir -p dmg-root artifacts
+          ditto dist/TakeIt.app dmg-root/TakeIt.app
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname TakeIt -srcfolder dmg-root -ov -format UDZO "artifacts/TakeIt_${VERSION}_aarch64.dmg"
+      - name: Package Windows NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --no-progress -y
+          }
+          if (Test-Path 'C:\Program Files (x86)\NSIS') {
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          cargo packager --release --packages takeit --formats nsis --binaries-dir target/release --out-dir dist
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Get-ChildItem -Path dist -Filter '*.exe' -Recurse |
+            Where-Object { $_.FullName -notmatch '\\\.cargo-packager\\' } |
+            Copy-Item -Destination artifacts/
+          if ((Get-ChildItem artifacts).Count -eq 0) {
+            throw "No Windows installer was produced under dist/"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: [prepare, package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
