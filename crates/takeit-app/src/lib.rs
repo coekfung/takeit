@@ -92,8 +92,16 @@ impl App {
                 PinEvent::Close => {
                     self.pins.remove(&id);
                 }
-                PinEvent::Copy => self.copy_pin(id),
-                PinEvent::Save => self.save_pin(id),
+                PinEvent::Copy => {
+                    if let Some(pin) = self.pins.get(&id) {
+                        copy_image(&pin.image, Some(id));
+                    }
+                }
+                PinEvent::Save => {
+                    if let Some(pin) = self.pins.get(&id) {
+                        self.save_image(&pin.image, Some(id));
+                    }
+                }
             },
         }
     }
@@ -153,28 +161,8 @@ impl App {
     fn handle_capture(&mut self, proxy: &EventProxy<AppEvent>, event: CaptureEvent) {
         self.capture.close();
         match event {
-            CaptureEvent::Copy(image) => {
-                if let Err(err) = export::copy_to_clipboard(&image) {
-                    error!("{err:#}");
-                    return;
-                }
-                info!(
-                    width = image.width,
-                    height = image.height,
-                    "copied screenshot to clipboard"
-                );
-            }
-            CaptureEvent::Save(image) => {
-                match export::save_to_dir(&image, &self.config.save_dir, self.config.format) {
-                    Ok(path) => info!(
-                        path = %path.display(),
-                        width = image.width,
-                        height = image.height,
-                        "saved screenshot"
-                    ),
-                    Err(err) => error!("{err:#}"),
-                }
-            }
+            CaptureEvent::Copy(image) => copy_image(&image, None),
+            CaptureEvent::Save(image) => self.save_image(&image, None),
             CaptureEvent::Pin(pin) => self.open_pin(proxy, pin),
             CaptureEvent::Cancelled => {}
         }
@@ -226,33 +214,14 @@ impl App {
         info!(id, width, height, "pinned screenshot");
     }
 
-    fn copy_pin(&self, id: u64) {
-        let Some(pin) = self.pins.get(&id) else {
-            return;
-        };
-        if let Err(err) = export::copy_to_clipboard(&pin.image) {
-            error!("{err:#}");
-            return;
-        }
-        info!(
-            id,
-            width = pin.image.width,
-            height = pin.image.height,
-            "copied pinned screenshot to clipboard"
-        );
-    }
-
-    fn save_pin(&self, id: u64) {
-        let Some(pin) = self.pins.get(&id) else {
-            return;
-        };
-        match export::save_to_dir(&pin.image, &self.config.save_dir, self.config.format) {
+    fn save_image(&self, image: &CapturedImage, pin: Option<u64>) {
+        match export::save_to_dir(image, &self.config.save_dir, self.config.format) {
             Ok(path) => info!(
-                id,
+                pin,
                 path = %path.display(),
-                width = pin.image.width,
-                height = pin.image.height,
-                "saved pinned screenshot"
+                width = image.width,
+                height = image.height,
+                "saved screenshot"
             ),
             Err(err) => error!("{err:#}"),
         }
@@ -274,11 +243,7 @@ impl App {
 
     fn fail(&mut self, control: &mut LoopControl, err: Error) {
         self.fatal_error = Some(err);
-        self.capture.close();
-        self.pins.clear();
-        self.hotkeys = None;
-        self.tray = None;
-        control.exit();
+        self.exit(control, ExitAction::Quit);
     }
 
     fn exit(&mut self, control: &mut LoopControl, action: ExitAction) {
@@ -289,6 +254,19 @@ impl App {
         self.tray = None;
         control.exit();
     }
+}
+
+fn copy_image(image: &CapturedImage, pin: Option<u64>) {
+    if let Err(err) = export::copy_to_clipboard(image) {
+        error!("{err:#}");
+        return;
+    }
+    info!(
+        pin,
+        width = image.width,
+        height = image.height,
+        "copied screenshot to clipboard"
+    );
 }
 
 fn open_config_dir() {
