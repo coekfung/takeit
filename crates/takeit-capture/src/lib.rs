@@ -6,6 +6,7 @@ mod ui;
 compile_error!("takeit-capture currently supports macOS and Windows");
 
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use takeit_egui::EguiFrame;
@@ -41,12 +42,14 @@ pub struct PinRequest {
     pub region: PixelRect,
 }
 
-/// Terminal event emitted once when a capture session finishes or cancels.
+/// Event emitted by an active capture session.
 ///
-/// The overlay is hidden before this event is emitted; call [`CaptureHost::close`] on the main
+/// [`CaptureEvent::CopyText`] is non-terminal and keeps the overlay open.
+/// All other variants hide the overlay first; call [`CaptureHost::close`] on the main
 /// loop to release the overlay window.
 pub enum CaptureEvent {
     Copy(CapturedImage),
+    CopyText(String),
     Save(CapturedImage),
     Pin(PinRequest),
     Cancelled,
@@ -93,7 +96,7 @@ impl CaptureHost {
         }
     }
 
-    pub fn start(&mut self, on_event: impl FnOnce(CaptureEvent) + 'static) -> Result<()> {
+    pub fn start(&mut self, on_event: impl FnMut(CaptureEvent) + 'static) -> Result<()> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -140,7 +143,7 @@ fn open_overlay(
     captured: CapturedMonitor,
     renderer: OverlayRenderer<NativeGpu>,
     screenshot_tex: egui::TextureId,
-    on_event: impl FnOnce(CaptureEvent) + 'static,
+    on_event: impl FnMut(CaptureEvent) + 'static,
 ) -> Result<OverlayWindow> {
     let pending = PendingOverlay::new(captured.display_id, renderer.gpu())?;
     let egui_ctx = egui::Context::default();
@@ -185,11 +188,11 @@ impl<F> SessionHandler<F> {
         target: &RenderTarget,
         output: egui::FullOutput,
         set_cursor: impl FnOnce(CursorIcon),
-    ) -> Result<bool> {
-        let repaint = output
+    ) -> Result<Duration> {
+        let repaint_delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
-            .is_some_and(|o| o.repaint_delay.is_zero());
+            .map_or(Duration::MAX, |o| o.repaint_delay);
         set_cursor(output.platform_output.cursor_icon.into());
         let frame = EguiFrame {
             screen_size: self.egui_input.logical_size(),
@@ -200,11 +203,11 @@ impl<F> SessionHandler<F> {
             textures_delta: output.textures_delta,
         };
         self.renderer.render(target, frame)?;
-        Ok(repaint)
+        Ok(repaint_delay)
     }
 }
 
-impl<F: FnOnce(CaptureEvent)> OverlayHandler for SessionHandler<F> {
+impl<F: FnMut(CaptureEvent)> OverlayHandler for SessionHandler<F> {
     fn on_event(&mut self, ctx: &OverlayControl<'_>, event: OverlayEvent) {
         if !self.egui_input.on_event(event) {
             ctx.close();
@@ -224,8 +227,9 @@ impl<F: FnOnce(CaptureEvent)> OverlayHandler for SessionHandler<F> {
             return;
         }
         match self.render(target, output, |icon| ctx.set_cursor(icon)) {
-            Ok(true) => ctx.request_redraw(),
-            Ok(false) => {}
+            Ok(delay) if delay.is_zero() => ctx.request_redraw(),
+            Ok(delay) if delay < Duration::MAX => ctx.request_redraw_after(delay),
+            Ok(_) => {}
             Err(err) => error!("overlay render failed: {err:#}"),
         }
     }

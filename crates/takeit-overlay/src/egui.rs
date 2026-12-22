@@ -92,6 +92,8 @@ impl EguiInput {
                     key: match key {
                         Key::Escape => egui::Key::Escape,
                         Key::Enter => egui::Key::Enter,
+                        Key::A => egui::Key::A,
+                        Key::C => egui::Key::C,
                     },
                     physical_key: None,
                     pressed,
@@ -141,6 +143,7 @@ impl From<egui::CursorIcon> for CursorIcon {
         match icon {
             egui::CursorIcon::Crosshair => Self::Crosshair,
             egui::CursorIcon::PointingHand => Self::PointingHand,
+            egui::CursorIcon::Text => Self::Text,
             egui::CursorIcon::Grab => Self::Grab,
             egui::CursorIcon::Grabbing => Self::Grabbing,
             egui::CursorIcon::ResizeHorizontal => Self::ResizeHorizontal,

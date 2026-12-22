@@ -87,6 +87,10 @@ impl SelectionState {
         self.rect.is_some() && self.drag.is_none()
     }
 
+    pub(super) fn is_on_handle(&self, pos: Pos2) -> bool {
+        matches!(self.hit_test(pos), HitTest::Handle(_))
+    }
+
     pub(super) fn show_loupe(&self) -> bool {
         self.rect.is_none()
             || matches!(

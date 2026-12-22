@@ -8,6 +8,8 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit-overlay currently supports macOS and Windows");
 
+use std::time::Duration;
+
 use anyhow::Result;
 
 #[cfg(target_os = "macos")]
@@ -35,6 +37,8 @@ pub enum MouseButton {
 pub enum Key {
     Escape,
     Enter,
+    A,
+    C,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +54,7 @@ pub enum CursorIcon {
     Default,
     Crosshair,
     PointingHand,
+    Text,
     Grab,
     Grabbing,
     ResizeHorizontal,
@@ -93,6 +98,10 @@ impl OverlayControl<'_> {
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
+    }
+
+    pub fn request_redraw_after(&self, delay: Duration) {
+        self.inner.request_redraw_after(delay);
     }
 
     /// Hide the overlay and stop VSync immediately.

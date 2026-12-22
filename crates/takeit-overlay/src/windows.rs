@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use takeit_gfx::{D3d11Gpu, D3d11Target};
@@ -20,16 +21,17 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    VK_A, VK_C, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -38,6 +40,7 @@ use crate::{
 };
 
 const WM_OVERLAY_VSYNC: u32 = WM_APP + 1;
+const REDRAW_TIMER_ID: usize = 1;
 
 pub(crate) struct Control<'a> {
     state: &'a WindowState,
@@ -50,6 +53,10 @@ impl Control<'_> {
 
     pub(crate) fn request_redraw(&self) {
         self.state.request_redraw();
+    }
+
+    pub(crate) fn request_redraw_after(&self, delay: Duration) {
+        self.state.request_redraw_after(delay);
     }
 
     pub(crate) fn close(&self) {
@@ -149,6 +156,7 @@ impl Pending {
             handler: RefCell::new(Some(handler)),
             tracking_mouse: Cell::new(false),
             cursor: Cell::new(self.cursor.get()),
+            redraw_timer_armed: Cell::new(false),
             closed: Cell::new(false),
         }));
         unsafe {
@@ -204,6 +212,7 @@ impl Drop for Window {
         let mut state = unsafe { Box::from_raw(self.state) };
         // Stop VSync before destroying the window and drop the DirectComposition target
         // before dropping the handler (which owns the D3D11Gpu that commits and trims).
+        state.cancel_redraw_timer();
         state.pacer.stop();
         state.target.take();
         unsafe {
@@ -222,6 +231,7 @@ struct WindowState {
     handler: RefCell<Option<Box<dyn OverlayHandler>>>,
     tracking_mouse: Cell<bool>,
     cursor: Cell<HCURSOR>,
+    redraw_timer_armed: Cell<bool>,
     closed: Cell<bool>,
 }
 
@@ -235,8 +245,36 @@ impl WindowState {
     }
 
     fn request_redraw(&self) {
+        self.cancel_redraw_timer();
         if !self.closed.get() {
             self.pacer.request_redraw();
+        }
+    }
+
+    fn request_redraw_after(&self, delay: Duration) {
+        if delay.is_zero() {
+            self.request_redraw();
+            return;
+        }
+        if self.closed.get() {
+            self.cancel_redraw_timer();
+            return;
+        }
+        let ms = delay.as_millis().min(i32::MAX as u128) as u32;
+        if ms == 0 {
+            self.request_redraw();
+            return;
+        }
+        if unsafe { SetTimer(Some(self.hwnd), REDRAW_TIMER_ID, ms, None) } != 0 {
+            self.redraw_timer_armed.set(true);
+        }
+    }
+
+    fn cancel_redraw_timer(&self) {
+        if self.redraw_timer_armed.replace(false) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), REDRAW_TIMER_ID);
+            }
         }
     }
 
@@ -255,6 +293,7 @@ impl WindowState {
     }
 
     fn dispatch_redraw(&self) {
+        self.cancel_redraw_timer();
         if self.closed.get() {
             return;
         }
@@ -272,6 +311,7 @@ impl WindowState {
     }
 
     fn hide_and_stop(&self) {
+        self.cancel_redraw_timer();
         self.pacer.stop();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -501,7 +541,7 @@ unsafe extern "system" fn wnd_proc(
 
     if state.closed.get() {
         return match msg {
-            WM_CLOSE | WM_OVERLAY_VSYNC => LRESULT(0),
+            WM_CLOSE | WM_OVERLAY_VSYNC | WM_TIMER => LRESULT(0),
             WM_PAINT => {
                 unsafe {
                     let _ = ValidateRect(Some(hwnd), None);
@@ -519,6 +559,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_OVERLAY_VSYNC => {
             state.dispatch_redraw();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == REDRAW_TIMER_ID => {
+            state.request_redraw();
             LRESULT(0)
         }
         WM_PAINT => {
@@ -581,6 +625,10 @@ unsafe extern "system" fn wnd_proc(
                 Key::Escape
             } else if vk == VK_RETURN.0 {
                 Key::Enter
+            } else if vk == VK_A.0 {
+                Key::A
+            } else if vk == VK_C.0 {
+                Key::C
             } else {
                 return LRESULT(0);
             };
@@ -627,6 +675,7 @@ fn load_cursor(icon: CursorIcon) -> HCURSOR {
     let id = match icon {
         CursorIcon::Crosshair => IDC_CROSS,
         CursorIcon::PointingHand => IDC_HAND,
+        CursorIcon::Text => IDC_IBEAM,
         CursorIcon::Grab | CursorIcon::Grabbing => IDC_SIZEALL,
         CursorIcon::ResizeHorizontal => IDC_SIZEWE,
         CursorIcon::ResizeVertical => IDC_SIZENS,

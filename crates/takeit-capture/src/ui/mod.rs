@@ -1,5 +1,6 @@
 mod hud;
 mod loupe;
+mod ocr;
 mod selection;
 
 use egui::emath::easing::quadratic_in_out;
@@ -8,6 +9,7 @@ use tracing::error;
 
 use crate::monitor::CapturedMonitor;
 use crate::{CaptureEvent, CapturedImage, PixelRect};
+use ocr::OcrOverlay;
 use selection::SelectionState;
 
 const DIM_FADE_SECS: f32 = 0.1;
@@ -24,16 +26,18 @@ pub(crate) struct OverlayUi<F> {
     screenshot_tex: TextureId,
     phase: Phase,
     selection: SelectionState,
+    ocr: OcrOverlay,
     on_event: Option<F>,
 }
 
-impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
+impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
     pub(crate) fn new(captured: CapturedMonitor, screenshot_tex: TextureId, on_event: F) -> Self {
         Self {
             captured,
             screenshot_tex,
             phase: Phase::Hidden,
             selection: SelectionState::default(),
+            ocr: OcrOverlay::default(),
             on_event: Some(on_event),
         }
     }
@@ -47,8 +51,15 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
     }
 
     pub(crate) fn cancel(&mut self) {
-        if let Some(on_event) = self.on_event.take() {
+        self.ocr.clear();
+        if let Some(mut on_event) = self.on_event.take() {
             on_event(CaptureEvent::Cancelled);
+        }
+    }
+
+    fn emit(&mut self, event: CaptureEvent) {
+        if let Some(on_event) = self.on_event.as_mut() {
+            on_event(event);
         }
     }
 
@@ -56,6 +67,7 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
         if self.is_finished() {
             return;
         }
+        self.ocr.poll(ui);
         let bounds = ui.max_rect();
 
         if self.phase != Phase::Closing && self.handle_shortcuts(ui, bounds) {
@@ -87,15 +99,26 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
             self.begin_cancel(ui);
             return false;
         }
-        if self.selection.has_completed_selection()
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-        {
-            self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image));
-            return true;
+        if self.selection.has_completed_selection() {
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+                self.ocr.select_all();
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C))
+                && let Some(text) = self.ocr.selected_text()
+            {
+                self.emit(CaptureEvent::CopyText(text));
+                self.ocr.trigger_copy_flash(ui.input(|i| i.time));
+                ui.request_repaint();
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image));
+                return true;
+            }
         }
         if ui.input(|i| i.pointer.secondary_pressed()) {
             if self.selection.rect().is_some() {
                 self.selection = SelectionState::default();
+                self.ocr.clear();
             } else {
                 self.begin_cancel(ui);
             }
@@ -106,6 +129,7 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
     fn begin_cancel(&mut self, ui: &Ui) {
         self.phase = Phase::Closing;
         self.selection = SelectionState::default();
+        self.ocr.clear();
         ui.set_cursor_icon(CursorIcon::Default);
         ui.request_repaint();
     }
@@ -115,7 +139,8 @@ impl<F: FnOnce(CaptureEvent)> OverlayUi<F> {
         bounds: Rect,
         build: impl FnOnce(CapturedImage, PixelRect) -> CaptureEvent,
     ) {
-        let Some(on_event) = self.on_event.take() else {
+        self.ocr.clear();
+        let Some(mut on_event) = self.on_event.take() else {
             return;
         };
         let event = self
@@ -286,5 +311,209 @@ mod tests {
             }
             _ => panic!("expected CaptureEvent::Copy matching hovered window"),
         }
+    }
+
+    #[test]
+    fn dragging_over_ocr_text_copies_without_closing_until_escape() {
+        use takeit_ocr::{NormRect, OcrDocument, OcrLine};
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let win = PixelRect {
+            x: 100,
+            y: 100,
+            width: 400,
+            height: 200,
+        };
+        let mut overlay = OverlayUi::new(
+            test_monitor(800, 600, vec![win]),
+            TextureId::User(0),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        overlay.start_fade_in();
+        overlay
+            .selection
+            .select(Rect::from_min_max(pos2(100.0, 100.0), pos2(500.0, 300.0)));
+
+        // Place "Hello" across x=[0.1..0.6], y=[0.2..0.4] -> logical x=[140..340], y=[140..180].
+        let line_rect = NormRect {
+            x: 0.1,
+            y: 0.2,
+            width: 0.5,
+            height: 0.2,
+        };
+        let char_rects = (0..5)
+            .map(|i| NormRect {
+                x: 0.1 + 0.1 * i as f32,
+                y: 0.2,
+                width: 0.1,
+                height: 0.2,
+            })
+            .collect();
+        overlay.ocr.set_doc_for_test(
+            win,
+            OcrDocument {
+                lines: vec![OcrLine {
+                    text: "Hello".to_string(),
+                    rect: line_rect,
+                    char_rects,
+                }],
+            },
+        );
+
+        // Warm up frame so egui registers the canvas layer, then hover over text -> I-beam cursor.
+        ctx.run_ui(frame_input(0.0, vec![]), |ui| overlay.update(ui))
+            .drop_without_applying_deltas();
+        let out = ctx.run_ui(
+            frame_input(0.01, vec![Event::PointerMoved(pos2(150.0, 160.0))]),
+            |ui| overlay.update(ui),
+        );
+        let cursor = out.platform_output.cursor_icon;
+        out.drop_without_applying_deltas();
+        assert_eq!(cursor, CursorIcon::Text);
+
+        // Drag across "ell" (x=185 -> x=305).
+        ctx.run_ui(
+            frame_input(
+                0.02,
+                vec![Event::PointerButton {
+                    pos: pos2(185.0, 160.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            ),
+            |ui| overlay.update(ui),
+        )
+        .drop_without_applying_deltas();
+        ctx.run_ui(
+            frame_input(0.03, vec![Event::PointerMoved(pos2(305.0, 160.0))]),
+            |ui| overlay.update(ui),
+        )
+        .drop_without_applying_deltas();
+        ctx.run_ui(
+            frame_input(
+                0.04,
+                vec![Event::PointerButton {
+                    pos: pos2(305.0, 160.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            ),
+            |ui| overlay.update(ui),
+        )
+        .drop_without_applying_deltas();
+
+        // Cmd/Ctrl+C copies text and keeps overlay active.
+        let copy = Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        ctx.run_ui(frame_input(0.05, vec![copy]), |ui| overlay.update(ui))
+            .drop_without_applying_deltas();
+        assert!(!overlay.is_finished());
+        match rx.try_recv() {
+            Ok(CaptureEvent::CopyText(text)) => assert_eq!(text, "ell"),
+            _ => panic!("expected CaptureEvent::CopyText"),
+        }
+
+        // Cmd/Ctrl+A selects full text, Cmd/Ctrl+C copies all.
+        let select_all = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let copy_all = Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        ctx.run_ui(frame_input(0.08, vec![select_all, copy_all]), |ui| {
+            overlay.update(ui)
+        })
+        .drop_without_applying_deltas();
+        assert!(!overlay.is_finished());
+        match rx.try_recv() {
+            Ok(CaptureEvent::CopyText(text)) => assert_eq!(text, "Hello"),
+            _ => panic!("expected full text copy after Cmd/Ctrl+A"),
+        }
+
+        // Clicking empty area clears text selection without moving selection or dropping OCR doc.
+        ctx.run_ui(
+            frame_input(
+                0.12,
+                vec![
+                    Event::PointerButton {
+                        pos: pos2(450.0, 260.0),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: pos2(450.0, 260.0),
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            ),
+            |ui| overlay.update(ui),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(overlay.ocr.selected_text(), None);
+        assert_eq!(
+            overlay.selection.rect(),
+            Some(Rect::from_min_max(pos2(100.0, 100.0), pos2(500.0, 300.0)))
+        );
+
+        // Double-clicking text selects the word.
+        for time in [0.14, 0.16] {
+            ctx.run_ui(
+                frame_input(
+                    time,
+                    vec![
+                        Event::PointerButton {
+                            pos: pos2(185.0, 160.0),
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                        Event::PointerButton {
+                            pos: pos2(185.0, 160.0),
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                ),
+                |ui| overlay.update(ui),
+            )
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(overlay.ocr.selected_text().as_deref(), Some("Hello"));
+
+        // Escape fades out and emits Cancelled.
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.run_ui(frame_input(0.20, vec![escape]), |ui| overlay.update(ui))
+            .drop_without_applying_deltas();
+        ctx.run_ui(frame_input(0.35, vec![]), |ui| overlay.update(ui))
+            .drop_without_applying_deltas();
+        assert!(matches!(rx.try_recv(), Ok(CaptureEvent::Cancelled)));
     }
 }

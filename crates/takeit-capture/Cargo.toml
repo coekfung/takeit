@@ -5,11 +5,15 @@ edition = "2024"
 description = "Screen capture, overlay rendering, and selection UI for TakeIt"
 license = "MIT"
 
+[features]
+ort = ["takeit-ocr/ort"]
+
 [dependencies]
 anyhow = "1"
 egui = { version = "0.38", features = ["default_fonts"] }
 takeit-egui = { path = "../takeit-egui" }
 takeit-gfx = { path = "../takeit-gfx" }
+takeit-ocr = { path = "../takeit-ocr" }
 takeit-overlay = { path = "../takeit-overlay", features = ["egui"] }
 tracing = "0.1"
 xcap = "0.10"

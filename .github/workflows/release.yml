@@ -24,7 +24,7 @@ jobs:
         id: meta
         shell: bash
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
             echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}"
@@ -40,8 +40,19 @@ jobs:
         include:
           - platform: macos-aarch64
             os: macos-15
+            bundle_ocr: false
+            cargo_args: ""
+            dmg_suffix: ""
+          - platform: macos-aarch64-ppocr
+            os: macos-15
+            bundle_ocr: true
+            cargo_args: "--features ort"
+            dmg_suffix: "_ppocr"
           - platform: windows-x64
             os: windows-latest
+            bundle_ocr: true
+            cargo_args: ""
+            dmg_suffix: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -53,20 +64,37 @@ jobs:
       - name: Ensure Metal Toolchain
         if: runner.os == 'macOS'
         run: xcrun -sdk macosx metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+      - name: Fetch PP-OCR models
+        if: matrix.bundle_ocr
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            python3 scripts/fetch-ocr-models.py packaging/models
+          else
+            python scripts/fetch-ocr-models.py packaging/models
+          fi
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${{ matrix.cargo_args }}
       - name: Package macOS DMG
         if: runner.os == 'macOS'
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          DMG_SUFFIX: ${{ matrix.dmg_suffix }}
+          BUNDLE_OCR: ${{ matrix.bundle_ocr }}
         run: |
-          cargo packager --release --packages takeit --formats app --binaries-dir target/release --out-dir dist
+          cargo packager --release --packages takeit-app --formats app --binaries-dir target/release --out-dir dist
+          if [ "${BUNDLE_OCR}" = "true" ]; then
+            test -f dist/TakeIt.app/Contents/Resources/models/det.onnx
+            test -f dist/TakeIt.app/Contents/Resources/models/rec.onnx
+          else
+            test ! -e dist/TakeIt.app/Contents/Resources/models
+          fi
           codesign --force --deep --sign - --timestamp=none dist/TakeIt.app
           mkdir -p dmg-root artifacts
           ditto dist/TakeIt.app dmg-root/TakeIt.app
           ln -s /Applications dmg-root/Applications
-          hdiutil create -volname TakeIt -srcfolder dmg-root -ov -format UDZO "artifacts/TakeIt_${VERSION}_aarch64.dmg"
+          hdiutil create -volname TakeIt -srcfolder dmg-root -ov -format UDZO "artifacts/TakeIt_${VERSION}_aarch64${DMG_SUFFIX}.dmg"
       - name: Package Windows NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,7 +105,7 @@ jobs:
           if (Test-Path 'C:\Program Files (x86)\NSIS') {
             $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
           }
-          cargo packager --release --packages takeit --formats nsis --binaries-dir target/release --out-dir dist
+          cargo packager --release --packages takeit-app --formats nsis --binaries-dir target/release --out-dir dist
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Get-ChildItem -Path dist -Filter '*.exe' -Recurse |
             Where-Object { $_.FullName -notmatch '\\\.cargo-packager\\' } |

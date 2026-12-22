@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -13,7 +14,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     MainThreadMarker, NSNumber, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSString,
+    NSString, NSTimer,
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
@@ -38,6 +39,10 @@ impl Control<'_> {
 
     pub(crate) fn request_redraw(&self) {
         self.view.request_redraw();
+    }
+
+    pub(crate) fn request_redraw_after(&self, delay: Duration) {
+        self.view.request_redraw_after(delay);
     }
 
     pub(crate) fn close(&self) {
@@ -208,6 +213,7 @@ struct ViewIvars {
     cursor: RefCell<Retained<NSCursor>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
+    redraw_timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 define_class!(
@@ -277,6 +283,12 @@ define_class!(
             self.dispatch_redraw();
         }
 
+        #[unsafe(method(onRedrawTimer:))]
+        fn on_redraw_timer(&self, _sender: Option<&NSTimer>) {
+            self.ivars().redraw_timer.borrow_mut().take();
+            self.request_redraw();
+        }
+
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.dispatch_event(OverlayEvent::PointerLeft);
@@ -322,6 +334,23 @@ define_class!(
             self.emit_key(event, false);
         }
 
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let modifiers = modifiers_from(event.modifierFlags());
+            if modifiers.command
+                && let Some(key) = key_from_event(event)
+            {
+                self.dispatch_event(OverlayEvent::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                });
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             self.dispatch_event(OverlayEvent::Key {
@@ -360,6 +389,7 @@ impl OverlayView {
             cursor: RefCell::new(NSCursor::crosshairCursor()),
             tracking_area: RefCell::new(None),
             display_link: RefCell::new(None),
+            redraw_timer: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // Assign layer before enabling `wantsLayer` to create a layer-hosting NSView.
@@ -383,6 +413,7 @@ impl OverlayView {
     }
 
     fn dispatch_redraw(&self) {
+        self.cancel_redraw_timer();
         if self.ivars().closed.get() {
             return;
         }
@@ -414,6 +445,7 @@ impl OverlayView {
     }
 
     fn request_redraw(&self) {
+        self.cancel_redraw_timer();
         if !self.ivars().closed.get()
             && let Some(link) = self.ivars().display_link.borrow().as_ref()
         {
@@ -421,7 +453,38 @@ impl OverlayView {
         }
     }
 
+    fn request_redraw_after(&self, delay: Duration) {
+        if delay.is_zero() {
+            self.request_redraw();
+            return;
+        }
+        self.cancel_redraw_timer();
+        if self.ivars().closed.get() {
+            return;
+        }
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                delay.as_secs_f64(),
+                self,
+                sel!(onRedrawTimer:),
+                None,
+                false,
+            )
+        };
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+        *self.ivars().redraw_timer.borrow_mut() = Some(timer);
+    }
+
+    fn cancel_redraw_timer(&self) {
+        if let Some(timer) = self.ivars().redraw_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
     fn stop_display_link(&self) {
+        self.cancel_redraw_timer();
         if let Some(link) = self.ivars().display_link.borrow_mut().take() {
             link.invalidate();
         }
@@ -457,10 +520,8 @@ impl OverlayView {
     }
 
     fn emit_key(&self, event: &NSEvent, pressed: bool) {
-        let key = match event.keyCode() {
-            KEYCODE_ESCAPE => Key::Escape,
-            KEYCODE_RETURN | KEYCODE_KP_ENTER => Key::Enter,
-            _ => return,
+        let Some(key) = key_from_event(event) else {
+            return;
         };
         self.dispatch_event(OverlayEvent::Key {
             key,
@@ -571,6 +632,23 @@ impl OverlayPanel {
     }
 }
 
+fn key_from_event(event: &NSEvent) -> Option<Key> {
+    match event.keyCode() {
+        KEYCODE_ESCAPE => Some(Key::Escape),
+        KEYCODE_RETURN | KEYCODE_KP_ENTER => Some(Key::Enter),
+        _ => {
+            let chars = event.charactersIgnoringModifiers()?.to_string();
+            if chars.eq_ignore_ascii_case("a") {
+                Some(Key::A)
+            } else if chars.eq_ignore_ascii_case("c") {
+                Some(Key::C)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn modifiers_from(flags: NSEventModifierFlags) -> Modifiers {
     Modifiers {
         shift: flags.contains(NSEventModifierFlags::Shift),
@@ -605,6 +683,7 @@ fn cursor_for_icon(icon: CursorIcon) -> Retained<NSCursor> {
     match icon {
         CursorIcon::Crosshair => NSCursor::crosshairCursor(),
         CursorIcon::PointingHand => NSCursor::pointingHandCursor(),
+        CursorIcon::Text => NSCursor::IBeamCursor(),
         CursorIcon::Grab => NSCursor::openHandCursor(),
         CursorIcon::Grabbing => NSCursor::closedHandCursor(),
         CursorIcon::ResizeHorizontal => resize(NSCursorFrameResizePosition::Left),
