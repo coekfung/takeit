@@ -2,13 +2,10 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
-use ort::session::run_options::RunOptions;
-use ort::value::TensorRef;
+use rten::{Model, ModelOptions, op_registry};
+use rten_tensor::NdTensorView;
 
 use crate::{NormRect, OcrLine};
 
@@ -32,242 +29,214 @@ const DET_CANDIDATES: &[&str] = &[
     "det.onnx",
     "ch_PP-OCRv5_det_mobile.onnx",
     "ch_PP-OCRv5_mobile_det.onnx",
-    "ch_PP-OCRv4_mobile_det.onnx",
 ];
 const REC_CANDIDATES: &[&str] = &[
     "rec.onnx",
     "ch_PP-OCRv5_rec_mobile.onnx",
     "ch_PP-OCRv5_rec_mobile_infer.onnx",
-    "ch_PP-OCRv4_rec_infer.onnx",
 ];
-const DICT_CANDIDATES: &[&str] = &["dict.txt", "ppocrv5_dict.txt", "ppocr_keys_v1.txt"];
+const DICT_CANDIDATES: &[&str] = &["dict.txt", "ppocrv5_dict.txt"];
 
-/// ONNX Runtime PP-OCR (det + rec) backend.
-struct OrtOcr {
-    det: Mutex<Session>,
-    rec: Mutex<Session>,
-    dict: Vec<String>,
+struct ModelPaths {
+    dir: PathBuf,
+    det: PathBuf,
+    rec: PathBuf,
 }
 
-impl OrtOcr {
-    /// Load PP-OCR `det` and `rec` ONNX models (plus dictionary) from `dir`.
-    fn from_dir(dir: &Path) -> Result<Self> {
-        let det_path = find_file(dir, DET_CANDIDATES)
-            .with_context(|| format!("missing PP-OCR det model in {}", dir.display()))?;
-        let rec_path = find_file(dir, REC_CANDIDATES)
-            .with_context(|| format!("missing PP-OCR rec model in {}", dir.display()))?;
-
-        let det = build_session(&det_path)?;
-        let rec = build_session(&rec_path)?;
-        let dict = load_dict(&rec, dir)?;
-
-        Ok(Self {
-            det: Mutex::new(det),
-            rec: Mutex::new(rec),
-            dict,
-        })
-    }
-
-    /// Load PP-OCR models from `TAKEIT_OCR_MODEL_DIR`, app bundle/exe `models/`, or user data dir.
-    fn load_default() -> Result<Self> {
-        let candidates = default_model_dirs();
-        for dir in &candidates {
-            if find_file(dir, DET_CANDIDATES).is_some() && find_file(dir, REC_CANDIDATES).is_some()
-            {
-                return Self::from_dir(dir);
-            }
+/// Locate PP-OCRv5 models from `TAKEIT_OCR_MODEL_DIR`, app bundle/exe `models/`, or user data dir.
+fn locate_models() -> Result<ModelPaths> {
+    let candidates = default_model_dirs();
+    for dir in &candidates {
+        if let (Some(det), Some(rec)) = (
+            find_file(dir, DET_CANDIDATES),
+            find_file(dir, REC_CANDIDATES),
+        ) {
+            return Ok(ModelPaths {
+                dir: dir.clone(),
+                det,
+                rec,
+            });
         }
-        let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
-        bail!(
-            "PP-OCR models not found (searched: {})",
-            searched.join(", ")
-        )
     }
+    let searched: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+    bail!(
+        "PP-OCRv5 models not found (searched: {})",
+        searched.join(", ")
+    )
 }
 
 pub(crate) fn recognize_lines(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<OcrLine>> {
-    let backend = cached_default()?;
-    let boxes = backend.detect(width, height, rgba)?;
+    let paths = locate_models()?;
+    let boxes = {
+        let det = load_model(&paths.det)?;
+        detect(&det, width, height, rgba)?
+    };
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
-    backend.recognize_boxes(width, height, rgba, &boxes)
+    let rec = load_model(&paths.rec)?;
+    let dict = load_dict(&rec, &paths.dir)?;
+    recognize_boxes(&rec, &dict, width, height, rgba, &boxes)
 }
 
-impl OrtOcr {
-    fn detect(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Vec<NormRect>> {
-        let layout = det_layout(width, height);
-        let input = preprocess_det(width as usize, height as usize, rgba, layout);
-        let run_options = shrink_run_options()?;
+fn detect(det: &Model, width: u32, height: u32, rgba: &[u8]) -> Result<Vec<NormRect>> {
+    let layout = det_layout(width, height);
+    let input = preprocess_det(width as usize, height as usize, rgba, layout);
 
-        let mut det = self.det.lock().unwrap_or_else(PoisonError::into_inner);
-        let tensor =
-            TensorRef::from_array_view(([1, 3, layout.det_h, layout.det_w], input.as_slice()))
-                .map_err(|e| anyhow!("failed to build det input tensor: {e}"))?;
-        let outputs = det
-            .run_with_options(ort::inputs![tensor], &run_options)
-            .map_err(|e| anyhow!("det inference failed: {e}"))?;
-        let (shape, prob) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("failed to extract det output: {e}"))?;
-        if shape.len() != 4
-            || shape[0] != 1
-            || shape[1] != 1
-            || shape[2] != layout.det_h as i64
-            || shape[3] != layout.det_w as i64
-        {
-            bail!("unexpected det output shape: {shape:?}");
-        }
-        Ok(extract_boxes(prob, layout))
+    let tensor = NdTensorView::from_data([1, 3, layout.det_h, layout.det_w], input.as_slice());
+    let output = det
+        .run_one(tensor.into(), None)
+        .map_err(|e| anyhow!("det inference failed: {e}"))?;
+    let (shape, prob) = output
+        .into_shape_vec::<f32, 4>()
+        .map_err(|e| anyhow!("failed to extract det output: {e}"))?;
+    if shape != [1, 1, layout.det_h, layout.det_w] {
+        bail!("unexpected det output shape: {shape:?}");
     }
-
-    fn recognize_boxes(
-        &self,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        boxes: &[NormRect],
-    ) -> Result<Vec<OcrLine>> {
-        let img_w = width as usize;
-        let img_h = height as usize;
-
-        struct Crop {
-            rect: NormRect,
-            x0: usize,
-            y0: usize,
-            w: usize,
-            h: usize,
-            resized_w: usize,
-        }
-
-        let mut crops = Vec::with_capacity(boxes.len());
-        for &rect in boxes {
-            let x0 = ((rect.x * img_w as f32).floor() as usize).min(img_w.saturating_sub(1));
-            let y0 = ((rect.y * img_h as f32).floor() as usize).min(img_h.saturating_sub(1));
-            let x1 = ((rect.right() * img_w as f32).ceil() as usize).clamp(x0 + 1, img_w);
-            let y1 = ((rect.bottom() * img_h as f32).ceil() as usize).clamp(y0 + 1, img_h);
-            let w = x1 - x0;
-            let h = y1 - y0;
-            let resized_w =
-                ((REC_HEIGHT as f32 * w as f32 / h as f32).ceil() as usize).clamp(1, REC_MAX_WIDTH);
-            crops.push(Crop {
-                rect,
-                x0,
-                y0,
-                w,
-                h,
-                resized_w,
-            });
-        }
-        // Sort by target width to minimize right-side padding within each batch.
-        crops.sort_by_key(|c| c.resized_w);
-
-        let run_options = shrink_run_options()?;
-        let mut rec = self.rec.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut lines = Vec::with_capacity(crops.len());
-
-        for chunk in crops.chunks(REC_BATCH_SIZE) {
-            let batch = chunk.len();
-            let batch_w = chunk
-                .iter()
-                .map(|c| c.resized_w)
-                .max()
-                .unwrap_or(REC_MIN_WIDTH)
-                .max(REC_MIN_WIDTH);
-            let plane = REC_HEIGHT * batch_w;
-            let sample_stride = 3 * plane;
-            let mut input = vec![0.0f32; batch * sample_stride];
-
-            for (b, crop) in chunk.iter().enumerate() {
-                preprocess_rec_crop(
-                    rgba,
-                    img_w,
-                    crop.x0,
-                    crop.y0,
-                    crop.w,
-                    crop.h,
-                    crop.resized_w,
-                    batch_w,
-                    &mut input[b * sample_stride..(b + 1) * sample_stride],
-                );
-            }
-
-            let tensor =
-                TensorRef::from_array_view(([batch, 3, REC_HEIGHT, batch_w], input.as_slice()))
-                    .map_err(|e| anyhow!("failed to build rec input tensor: {e}"))?;
-            let outputs = rec
-                .run_with_options(ort::inputs![tensor], &run_options)
-                .map_err(|e| anyhow!("rec inference failed: {e}"))?;
-            let (shape, probs) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow!("failed to extract rec output: {e}"))?;
-            if shape.len() != 3 || shape[0] != batch as i64 || shape[1] <= 0 || shape[2] <= 0 {
-                bail!("unexpected rec output shape: {shape:?}");
-            }
-            let steps = shape[1] as usize;
-            let classes = shape[2] as usize;
-            if classes != self.dict.len() + 1 && classes != self.dict.len() + 2 {
-                bail!(
-                    "rec output class count {} does not match dictionary length {}",
-                    classes,
-                    self.dict.len()
-                );
-            }
-
-            for (b, crop) in chunk.iter().enumerate() {
-                let sample = &probs[b * steps * classes..(b + 1) * steps * classes];
-                let valid_steps = (crop.resized_w as f32 / batch_w as f32) * steps as f32;
-                if let Some(line) =
-                    decode_ctc_line(sample, steps, valid_steps, classes, &self.dict, crop.rect)
-                {
-                    lines.push(line);
-                }
-            }
-        }
-        Ok(lines)
-    }
+    Ok(extract_boxes(&prob, layout))
 }
 
-fn cached_default() -> Result<Arc<OrtOcr>> {
-    static CACHE: Mutex<Option<Arc<OrtOcr>>> = Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(backend) = guard.as_ref() {
-        return Ok(Arc::clone(backend));
+fn recognize_boxes(
+    rec: &Model,
+    dict: &[String],
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    boxes: &[NormRect],
+) -> Result<Vec<OcrLine>> {
+    let img_w = width as usize;
+    let img_h = height as usize;
+
+    struct Crop {
+        rect: NormRect,
+        x0: usize,
+        y0: usize,
+        w: usize,
+        h: usize,
+        resized_w: usize,
     }
-    let backend = Arc::new(OrtOcr::load_default()?);
-    *guard = Some(Arc::clone(&backend));
-    Ok(backend)
+
+    let mut crops = Vec::with_capacity(boxes.len());
+    for &rect in boxes {
+        let x0 = ((rect.x * img_w as f32).floor() as usize).min(img_w.saturating_sub(1));
+        let y0 = ((rect.y * img_h as f32).floor() as usize).min(img_h.saturating_sub(1));
+        let x1 = ((rect.right() * img_w as f32).ceil() as usize).clamp(x0 + 1, img_w);
+        let y1 = ((rect.bottom() * img_h as f32).ceil() as usize).clamp(y0 + 1, img_h);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let resized_w =
+            ((REC_HEIGHT as f32 * w as f32 / h as f32).ceil() as usize).clamp(1, REC_MAX_WIDTH);
+        crops.push(Crop {
+            rect,
+            x0,
+            y0,
+            w,
+            h,
+            resized_w,
+        });
+    }
+    // Sort by target width to minimize right-side padding within each batch.
+    crops.sort_by_key(|c| c.resized_w);
+
+    let mut lines = Vec::with_capacity(crops.len());
+
+    for chunk in crops.chunks(REC_BATCH_SIZE) {
+        let batch = chunk.len();
+        let batch_w = chunk
+            .iter()
+            .map(|c| c.resized_w)
+            .max()
+            .unwrap_or(REC_MIN_WIDTH)
+            .max(REC_MIN_WIDTH);
+        let plane = REC_HEIGHT * batch_w;
+        let sample_stride = 3 * plane;
+        let mut input = vec![0.0f32; batch * sample_stride];
+
+        for (b, crop) in chunk.iter().enumerate() {
+            preprocess_rec_crop(
+                rgba,
+                img_w,
+                crop.x0,
+                crop.y0,
+                crop.w,
+                crop.h,
+                crop.resized_w,
+                batch_w,
+                &mut input[b * sample_stride..(b + 1) * sample_stride],
+            );
+        }
+
+        let tensor = NdTensorView::from_data([batch, 3, REC_HEIGHT, batch_w], input.as_slice());
+        let output = rec
+            .run_one(tensor.into(), None)
+            .map_err(|e| anyhow!("rec inference failed: {e}"))?;
+        let (shape, probs) = output
+            .into_shape_vec::<f32, 3>()
+            .map_err(|e| anyhow!("failed to extract rec output: {e}"))?;
+        let [out_batch, steps, classes] = shape;
+        if out_batch != batch || steps == 0 || classes == 0 {
+            bail!("unexpected rec output shape: {shape:?}");
+        }
+        if classes != dict.len() + 1 && classes != dict.len() + 2 {
+            bail!(
+                "rec output class count {} does not match dictionary length {}",
+                classes,
+                dict.len()
+            );
+        }
+
+        for (b, crop) in chunk.iter().enumerate() {
+            let sample = &probs[b * steps * classes..(b + 1) * steps * classes];
+            let valid_steps = (crop.resized_w as f32 / batch_w as f32) * steps as f32;
+            if let Some(line) =
+                decode_ctc_line(sample, steps, valid_steps, classes, dict, crop.rect)
+            {
+                lines.push(line);
+            }
+        }
+    }
+    Ok(lines)
 }
 
-fn build_session(path: &Path) -> Result<Session> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(4))
-        .unwrap_or(2);
-    Session::builder()
-        .map_err(|e| anyhow!("failed to create ONNX session builder: {e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| anyhow!("failed to set ONNX optimization level: {e}"))?
-        .with_memory_pattern(false)
-        .map_err(|e| anyhow!("failed to disable ONNX memory pattern: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| anyhow!("failed to set ONNX thread count: {e}"))?
-        .commit_from_file(path)
+fn load_model(path: &Path) -> Result<Model> {
+    // Minimal operator set used by RapidOCR PP-OCRv5 mobile det + rec models.
+    let ops = op_registry!(
+        Add,
+        AveragePool,
+        BatchNormalization,
+        Concat,
+        Conv,
+        ConvTranspose,
+        Div,
+        GlobalAveragePool,
+        HardSigmoid,
+        HardSwish,
+        Identity,
+        MatMul,
+        Mul,
+        Pow,
+        ReduceMean,
+        Relu,
+        Reshape,
+        Resize,
+        Shape,
+        Sigmoid,
+        Slice,
+        Softmax,
+        Sqrt,
+        Squeeze,
+        Sub,
+        Transpose,
+        Unsqueeze
+    );
+    ModelOptions::with_ops(ops)
+        .load_file(path)
         .map_err(|e| anyhow!("failed to load ONNX model {}: {e}", path.display()))
 }
 
-fn shrink_run_options() -> Result<RunOptions> {
-    let mut opts =
-        RunOptions::new().map_err(|e| anyhow!("failed to create ONNX run options: {e}"))?;
-    opts.add_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
-        .map_err(|e| anyhow!("failed to configure ONNX arena shrinkage: {e}"))?;
-    Ok(opts)
-}
-
-fn load_dict(rec: &Session, dir: &Path) -> Result<Vec<String>> {
-    if let Ok(meta) = rec.metadata()
-        && let Some(raw) = meta.custom("character")
-    {
-        let dict = parse_dict(&raw);
+fn load_dict(rec: &Model, dir: &Path) -> Result<Vec<String>> {
+    if let Some(raw) = rec.metadata().get("character") {
+        let dict = parse_dict(raw);
         if !dict.is_empty() {
             return Ok(dict);
         }

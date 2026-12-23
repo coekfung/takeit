@@ -7,17 +7,15 @@ license = "MIT"
 
 [features]
 default = []
-ort = ["dep:ort", "dep:dirs"]
+ppocr = ["dep:rten", "dep:rten-tensor", "dep:dirs"]
 
 [dependencies]
 anyhow = "1"
 dirs = { version = "7", optional = true }
-ort = { version = "=2.0.0-rc.11", default-features = false, optional = true, features = [
-    "std",
-    "tracing",
-    "download-binaries",
-    "tls-native",
+rten = { version = "0.28", default-features = false, optional = true, features = [
+    "onnx_format",
 ] }
+rten-tensor = { version = "0.28", optional = true }
 tracing = "0.1"
 unicode-segmentation = "1"
 
@@ -55,9 +53,7 @@ objc2-vision = { version = "0.3", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dirs = "7"
-ort = { version = "=2.0.0-rc.11", default-features = false, features = [
-    "std",
-    "tracing",
-    "download-binaries",
-    "tls-native",
+rten = { version = "0.28", default-features = false, features = [
+    "onnx_format",
 ] }
+rten-tensor = "0.28"

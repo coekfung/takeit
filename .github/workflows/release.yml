@@ -46,7 +46,7 @@ jobs:
           - platform: macos-aarch64-ppocr
             os: macos-15
             bundle_ocr: true
-            cargo_args: "--features ort"
+            cargo_args: "--features ppocr"
             dmg_suffix: "_ppocr"
           - platform: windows-x64
             os: windows-latest

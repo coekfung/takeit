@@ -6,7 +6,7 @@ description = "Screen capture, overlay rendering, and selection UI for TakeIt"
 license = "MIT"
 
 [features]
-ort = ["takeit-ocr/ort"]
+ppocr = ["takeit-ocr/ppocr"]
 
 [dependencies]
 anyhow = "1"

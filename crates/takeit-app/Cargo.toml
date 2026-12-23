@@ -10,7 +10,7 @@ name = "takeit"
 path = "src/main.rs"
 
 [features]
-ort = ["takeit-capture/ort"]
+ppocr = ["takeit-capture/ppocr"]
 
 [dependencies]
 anyhow = "1"

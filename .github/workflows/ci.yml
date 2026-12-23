@@ -44,8 +44,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
-      - name: Check macOS ORT feature
+      - name: Check macOS PP-OCR feature
         if: runner.os == 'macOS'
         run: |
-          cargo clippy --workspace --all-targets --features ort --locked -- -D warnings
-          cargo test -p takeit-ocr --features ort --locked
+          cargo clippy --workspace --all-targets --features ppocr --locked -- -D warnings
+          cargo test -p takeit-ocr --features ppocr --locked
