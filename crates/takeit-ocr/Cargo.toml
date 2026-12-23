@@ -1,0 +1,63 @@
+[package]
+name = "takeit-ocr"
+version = "0.1.0"
+edition = "2024"
+description = "OCR and text selection engine for TakeIt"
+license = "MIT"
+
+[features]
+default = []
+ort = ["dep:ort", "dep:dirs"]
+
+[dependencies]
+anyhow = "1"
+dirs = { version = "7", optional = true }
+ort = { version = "=2.0.0-rc.11", default-features = false, optional = true, features = [
+    "std",
+    "tracing",
+    "download-binaries",
+    "tls-native",
+] }
+tracing = "0.1"
+unicode-segmentation = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+    "CFData",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGImage",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSRange",
+    "NSString",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+dirs = "7"
+ort = { version = "=2.0.0-rc.11", default-features = false, features = [
+    "std",
+    "tracing",
+    "download-binaries",
+    "tls-native",
+] }

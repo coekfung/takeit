@@ -8,6 +8,8 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit-overlay currently supports macOS and Windows");
 
+use std::time::Duration;
+
 use anyhow::Result;
 
 #[cfg(target_os = "macos")]
@@ -35,6 +37,8 @@ pub enum MouseButton {
 pub enum Key {
     Escape,
     Enter,
+    A,
+    C,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,6 +54,7 @@ pub enum CursorIcon {
     Default,
     Crosshair,
     PointingHand,
+    Text,
     Grab,
     Grabbing,
     ResizeHorizontal,
@@ -61,6 +66,7 @@ pub enum CursorIcon {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OverlayEvent {
     Focused(bool),
+    ModifiersChanged(Modifiers),
     PointerMoved {
         x: f32,
         y: f32,
@@ -93,6 +99,10 @@ impl OverlayControl<'_> {
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
+    }
+
+    pub fn request_redraw_after(&self, delay: Duration) {
+        self.inner.request_redraw_after(delay);
     }
 
     /// Hide the overlay and stop VSync immediately.
@@ -150,6 +160,20 @@ impl PendingOverlay {
     }
 }
 
+/// Thread-safe handle to request a redraw on a live [`OverlayWindow`] from any thread.
+///
+/// Becomes a no-op once the overlay is closed or dropped.
+#[derive(Clone)]
+pub struct OverlayWaker {
+    inner: platform::Waker,
+}
+
+impl OverlayWaker {
+    pub fn request_redraw(&self) {
+        self.inner.request_redraw();
+    }
+}
+
 /// Live transient fullscreen overlay window attached to the caller's main-thread event loop.
 ///
 /// Dropping `OverlayWindow` hides the window, stops VSync, releases the render target,
@@ -173,5 +197,11 @@ impl OverlayWindow {
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
+    }
+
+    pub fn waker(&self) -> OverlayWaker {
+        OverlayWaker {
+            inner: self.inner.waker(),
+        }
     }
 }

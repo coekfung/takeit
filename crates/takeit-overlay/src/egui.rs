@@ -54,6 +54,9 @@ impl EguiInput {
                 }
                 self.raw_input.events.push(Event::WindowFocused(focused));
             }
+            OverlayEvent::ModifiersChanged(modifiers) => {
+                self.sync_modifiers(modifiers.into());
+            }
             OverlayEvent::PointerMoved { x, y } => {
                 self.raw_input
                     .events
@@ -86,12 +89,22 @@ impl EguiInput {
                 pressed,
                 modifiers,
             } => {
-                let modifiers = modifiers.into();
+                let modifiers: egui::Modifiers = modifiers.into();
                 self.sync_modifiers(modifiers);
+                if pressed
+                    && key == Key::C
+                    && modifiers.command_only()
+                    && (!cfg!(target_os = "macos") || !modifiers.ctrl)
+                {
+                    self.raw_input.events.push(Event::Copy);
+                    return true;
+                }
                 self.raw_input.events.push(Event::Key {
                     key: match key {
                         Key::Escape => egui::Key::Escape,
                         Key::Enter => egui::Key::Enter,
+                        Key::A => egui::Key::A,
+                        Key::C => egui::Key::C,
                     },
                     physical_key: None,
                     pressed,
@@ -141,6 +154,7 @@ impl From<egui::CursorIcon> for CursorIcon {
         match icon {
             egui::CursorIcon::Crosshair => Self::Crosshair,
             egui::CursorIcon::PointingHand => Self::PointingHand,
+            egui::CursorIcon::Text => Self::Text,
             egui::CursorIcon::Grab => Self::Grab,
             egui::CursorIcon::Grabbing => Self::Grabbing,
             egui::CursorIcon::ResizeHorizontal => Self::ResizeHorizontal,
@@ -149,5 +163,51 @@ impl From<egui::CursorIcon> for CursorIcon {
             egui::CursorIcon::ResizeNeSw => Self::ResizeNeSw,
             _ => Self::Default,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_mods() -> Modifiers {
+        Modifiers {
+            command: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn command_only_c_emits_copy_event() {
+        let mut input = EguiInput::new((800.0, 600.0), 1.0);
+        let cmd = command_mods();
+        assert!(input.on_event(OverlayEvent::Key {
+            key: Key::C,
+            pressed: true,
+            modifiers: cmd,
+        }));
+        let events = input.take().events;
+        assert_eq!(
+            events,
+            vec![Event::ModifiersChanged(cmd.into()), Event::Copy]
+        );
+
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        assert!(input.on_event(OverlayEvent::Key {
+            key: Key::C,
+            pressed: true,
+            modifiers: cmd_shift,
+        }));
+        let events = input.take().events;
+        assert!(events.iter().all(|e| !matches!(e, Event::Copy)));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Key {
+                key: egui::Key::C,
+                pressed: true,
+                ..
+            }
+        )));
     }
 }

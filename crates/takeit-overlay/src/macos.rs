@@ -1,4 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
@@ -10,10 +13,12 @@ use objc2_app_kit::{
     NSScreenSaverWindowLevel, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::CGSize;
+use objc2_core_foundation::{
+    CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CGSize, kCFRunLoopCommonModes,
+};
 use objc2_foundation::{
     MainThreadMarker, NSNumber, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSString,
+    NSString, NSTimer,
 };
 use objc2_metal::{MTLDevice, MTLPixelFormat};
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
@@ -23,9 +28,82 @@ use crate::{
     CursorIcon, Key, Modifiers, MouseButton, OverlayControl, OverlayEvent, OverlayHandler,
 };
 
+const KEYCODE_A: u16 = 0;
+const KEYCODE_C: u16 = 8;
 const KEYCODE_RETURN: u16 = 36;
 const KEYCODE_ESCAPE: u16 = 53;
 const KEYCODE_KP_ENTER: u16 = 76;
+
+struct WakerSource {
+    source: CFRetained<CFRunLoopSource>,
+    main_loop: CFRetained<CFRunLoop>,
+}
+
+// SAFETY: `CFRunLoopSource::signal` and `CFRunLoop::wake_up` are thread-safe
+// CoreFoundation operations; signaling and invalidation are serialized by the
+// `Mutex` in `Waker`.
+unsafe impl Send for WakerSource {}
+
+#[derive(Clone)]
+pub(crate) struct Waker {
+    state: Arc<Mutex<Option<WakerSource>>>,
+}
+
+impl Waker {
+    fn inactive() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn request_redraw(&self) {
+        let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(inner) = guard.as_ref() {
+            inner.source.signal();
+            inner.main_loop.wake_up();
+        }
+    }
+
+    fn attach(&self, view: &OverlayView) {
+        let Some(main_loop) = CFRunLoop::main() else {
+            return;
+        };
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: std::ptr::from_ref(view) as *mut c_void,
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(on_wake_source),
+        };
+        let Some(source) = (unsafe { CFRunLoopSource::new(None, 0, &mut context) }) else {
+            return;
+        };
+        main_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(old) = guard.replace(WakerSource { source, main_loop }) {
+            old.source.invalidate();
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(inner) = guard.take() {
+            inner.source.invalidate();
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn on_wake_source(info: *mut c_void) {
+    // SAFETY: The source is only registered on the main run loop and is always
+    // invalidated on the main thread before `OverlayView` can be deallocated.
+    let view = unsafe { &*info.cast::<OverlayView>() };
+    view.request_redraw();
+}
 
 pub(crate) struct Control<'a> {
     view: &'a OverlayView,
@@ -38,6 +116,10 @@ impl Control<'_> {
 
     pub(crate) fn request_redraw(&self) {
         self.view.request_redraw();
+    }
+
+    pub(crate) fn request_redraw_after(&self, delay: Duration) {
+        self.view.request_redraw_after(delay);
     }
 
     pub(crate) fn close(&self) {
@@ -105,6 +187,7 @@ impl Pending {
         NSApplication::sharedApplication(panel.mtm()).unhideWithoutActivation();
         panel.orderFrontRegardless();
         view.attach_display_link();
+        view.ivars().waker.attach(view);
         *view.ivars().handler.borrow_mut() = Some(handler);
         panel.makeKeyAndOrderFront(None);
         Window {
@@ -144,6 +227,10 @@ impl Window {
 
     pub(crate) fn request_redraw(&self) {
         self.panel.view().request_redraw();
+    }
+
+    pub(crate) fn waker(&self) -> Waker {
+        self.panel.view().ivars().waker.clone()
     }
 }
 
@@ -208,6 +295,14 @@ struct ViewIvars {
     cursor: RefCell<Retained<NSCursor>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
+    redraw_timer: RefCell<Option<Retained<NSTimer>>>,
+    waker: Waker,
+}
+
+impl Drop for ViewIvars {
+    fn drop(&mut self) {
+        self.waker.invalidate();
+    }
 }
 
 define_class!(
@@ -277,6 +372,12 @@ define_class!(
             self.dispatch_redraw();
         }
 
+        #[unsafe(method(onRedrawTimer:))]
+        fn on_redraw_timer(&self, _sender: Option<&NSTimer>) {
+            self.ivars().redraw_timer.borrow_mut().take();
+            self.request_redraw();
+        }
+
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.dispatch_event(OverlayEvent::PointerLeft);
@@ -322,6 +423,30 @@ define_class!(
             self.emit_key(event, false);
         }
 
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            self.dispatch_event(OverlayEvent::ModifiersChanged(modifiers_from(
+                event.modifierFlags(),
+            )));
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let modifiers = modifiers_from(event.modifierFlags());
+            if let Some(key) = key_from_event(event)
+                && should_intercept_key_equivalent(key, modifiers)
+            {
+                self.dispatch_event(OverlayEvent::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                });
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             self.dispatch_event(OverlayEvent::Key {
@@ -360,6 +485,8 @@ impl OverlayView {
             cursor: RefCell::new(NSCursor::crosshairCursor()),
             tracking_area: RefCell::new(None),
             display_link: RefCell::new(None),
+            redraw_timer: RefCell::new(None),
+            waker: Waker::inactive(),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // Assign layer before enabling `wantsLayer` to create a layer-hosting NSView.
@@ -383,6 +510,7 @@ impl OverlayView {
     }
 
     fn dispatch_redraw(&self) {
+        self.cancel_redraw_timer();
         if self.ivars().closed.get() {
             return;
         }
@@ -414,6 +542,7 @@ impl OverlayView {
     }
 
     fn request_redraw(&self) {
+        self.cancel_redraw_timer();
         if !self.ivars().closed.get()
             && let Some(link) = self.ivars().display_link.borrow().as_ref()
         {
@@ -421,7 +550,39 @@ impl OverlayView {
         }
     }
 
+    fn request_redraw_after(&self, delay: Duration) {
+        if delay.is_zero() {
+            self.request_redraw();
+            return;
+        }
+        self.cancel_redraw_timer();
+        if self.ivars().closed.get() {
+            return;
+        }
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                delay.as_secs_f64(),
+                self,
+                sel!(onRedrawTimer:),
+                None,
+                false,
+            )
+        };
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+        *self.ivars().redraw_timer.borrow_mut() = Some(timer);
+    }
+
+    fn cancel_redraw_timer(&self) {
+        if let Some(timer) = self.ivars().redraw_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
     fn stop_display_link(&self) {
+        self.cancel_redraw_timer();
+        self.ivars().waker.invalidate();
         if let Some(link) = self.ivars().display_link.borrow_mut().take() {
             link.invalidate();
         }
@@ -457,10 +618,8 @@ impl OverlayView {
     }
 
     fn emit_key(&self, event: &NSEvent, pressed: bool) {
-        let key = match event.keyCode() {
-            KEYCODE_ESCAPE => Key::Escape,
-            KEYCODE_RETURN | KEYCODE_KP_ENTER => Key::Enter,
-            _ => return,
+        let Some(key) = key_from_event(event) else {
+            return;
         };
         self.dispatch_event(OverlayEvent::Key {
             key,
@@ -571,6 +730,49 @@ impl OverlayPanel {
     }
 }
 
+fn key_from_event(event: &NSEvent) -> Option<Key> {
+    let code = event.keyCode();
+    if matches!(code, KEYCODE_ESCAPE | KEYCODE_RETURN | KEYCODE_KP_ENTER) {
+        return key_from_code_and_chars(code, None);
+    }
+    let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+    key_from_code_and_chars(code, chars.as_deref())
+}
+
+fn key_from_code_and_chars(code: u16, chars: Option<&str>) -> Option<Key> {
+    match code {
+        KEYCODE_ESCAPE => Some(Key::Escape),
+        KEYCODE_RETURN | KEYCODE_KP_ENTER => Some(Key::Enter),
+        _ => {
+            if let Some(chars) = chars {
+                if chars.eq_ignore_ascii_case("a") {
+                    return Some(Key::A);
+                }
+                if chars.eq_ignore_ascii_case("c") {
+                    return Some(Key::C);
+                }
+                if !chars.is_empty() && chars.is_ascii() {
+                    return None;
+                }
+            }
+            match code {
+                KEYCODE_A => Some(Key::A),
+                KEYCODE_C => Some(Key::C),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn should_intercept_key_equivalent(key: Key, modifiers: Modifiers) -> bool {
+    match key {
+        Key::A | Key::C => {
+            modifiers.command && !modifiers.shift && !modifiers.ctrl && !modifiers.alt
+        }
+        Key::Escape | Key::Enter => modifiers == Modifiers::default(),
+    }
+}
+
 fn modifiers_from(flags: NSEventModifierFlags) -> Modifiers {
     Modifiers {
         shift: flags.contains(NSEventModifierFlags::Shift),
@@ -605,6 +807,7 @@ fn cursor_for_icon(icon: CursorIcon) -> Retained<NSCursor> {
     match icon {
         CursorIcon::Crosshair => NSCursor::crosshairCursor(),
         CursorIcon::PointingHand => NSCursor::pointingHandCursor(),
+        CursorIcon::Text => NSCursor::IBeamCursor(),
         CursorIcon::Grab => NSCursor::openHandCursor(),
         CursorIcon::Grabbing => NSCursor::closedHandCursor(),
         CursorIcon::ResizeHorizontal => resize(NSCursorFrameResizePosition::Left),
@@ -612,5 +815,46 @@ fn cursor_for_icon(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::ResizeNwSe => resize(NSCursorFrameResizePosition::TopLeft),
         CursorIcon::ResizeNeSw => resize(NSCursorFrameResizePosition::TopRight),
         CursorIcon::Default => NSCursor::arrowCursor(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_mapping_preserves_latin_layouts_and_falls_back_for_non_ascii() {
+        assert_eq!(
+            key_from_code_and_chars(KEYCODE_ESCAPE, None),
+            Some(Key::Escape)
+        );
+        assert_eq!(
+            key_from_code_and_chars(KEYCODE_RETURN, None),
+            Some(Key::Enter)
+        );
+        assert_eq!(
+            key_from_code_and_chars(KEYCODE_KP_ENTER, None),
+            Some(Key::Enter)
+        );
+
+        // QWERTY
+        assert_eq!(key_from_code_and_chars(KEYCODE_A, Some("a")), Some(Key::A));
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("c")), Some(Key::C));
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("C")), Some(Key::C));
+
+        // Dvorak: physical key 8 is 'j', physical key 34 is 'c'
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("j")), None);
+        assert_eq!(key_from_code_and_chars(34, Some("c")), Some(Key::C));
+
+        // AZERTY: physical key 0 is 'q', physical key 12 is 'a'
+        assert_eq!(key_from_code_and_chars(KEYCODE_A, Some("q")), None);
+        assert_eq!(key_from_code_and_chars(12, Some("a")), Some(Key::A));
+
+        // Non-Latin layouts (Cyrillic, Greek, Korean) fall back to ANSI keyCode
+        assert_eq!(key_from_code_and_chars(KEYCODE_A, Some("ф")), Some(Key::A));
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("с")), Some(Key::C));
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("ψ")), Some(Key::C));
+        assert_eq!(key_from_code_and_chars(KEYCODE_C, Some("ㅊ")), Some(Key::C));
+        assert_eq!(key_from_code_and_chars(1, Some("ы")), None);
     }
 }

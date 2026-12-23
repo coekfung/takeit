@@ -35,16 +35,19 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFCGTypes",
+    "CFRunLoop",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",
+    "NSDate",
     "NSDictionary",
     "NSGeometry",
     "NSObjCRuntime",
     "NSObject",
     "NSRunLoop",
     "NSString",
+    "NSTimer",
     "NSValue",
 ] }
 objc2-metal = { version = "0.3", default-features = false, features = [

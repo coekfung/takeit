@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod export;
 mod hotkey;
@@ -152,7 +154,10 @@ impl App {
         let capture_proxy = proxy.clone();
         if let Err(err) = self
             .capture
-            .start(move |event| capture_proxy.send_event(AppEvent::Capture(event)))
+            .start(
+                move |event| capture_proxy.send_event(AppEvent::Capture(event)),
+                |text| copy_text(&text),
+            )
             .context("failed to start capture")
         {
             error!("{err:#}");
@@ -284,6 +289,14 @@ fn copy_image(image: &CapturedImage, pin: Option<u64>) {
     );
 }
 
+fn copy_text(text: &str) {
+    if let Err(err) = export::copy_text_to_clipboard(text) {
+        error!("{err:#}");
+        return;
+    }
+    info!(chars = text.chars().count(), "copied OCR text to clipboard");
+}
+
 fn open_config_dir() {
     let result = Config::dir().and_then(|dir| platform::open_dir(&dir));
     if let Err(err) = result {
@@ -332,7 +345,7 @@ fn run_loop(config: Config) -> Result<ExitAction> {
     Ok(app.exit_action)
 }
 
-pub fn run() -> ExitCode {
+fn main() -> ExitCode {
     rust_i18n::set_locale(&Language::Auto.resolve());
     install_panic_hook();
 

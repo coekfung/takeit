@@ -6,7 +6,7 @@ const CORNER_HIT_RADIUS: f32 = 7.0;
 const EDGE_HIT_MARGIN: f32 = 5.0;
 const MIN_SELECTION_PT: f32 = 2.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Handle {
     NorthWest,
     North,
@@ -19,15 +19,16 @@ pub(super) enum Handle {
 }
 
 impl Handle {
+    /// Emitted edges-first, then corners so corner squares take priority over edge strips.
     pub(super) const ALL: [Self; 8] = [
-        Self::NorthWest,
         Self::North,
-        Self::NorthEast,
-        Self::East,
-        Self::SouthEast,
         Self::South,
-        Self::SouthWest,
         Self::West,
+        Self::East,
+        Self::NorthWest,
+        Self::NorthEast,
+        Self::SouthEast,
+        Self::SouthWest,
     ];
 
     pub(super) fn position(self, rect: Rect) -> Pos2 {
@@ -44,6 +45,30 @@ impl Handle {
         }
     }
 
+    pub(super) fn hit_rect(self, rect: Rect) -> Rect {
+        match self {
+            Self::NorthWest | Self::NorthEast | Self::SouthEast | Self::SouthWest => {
+                Rect::from_center_size(self.position(rect), Vec2::splat(CORNER_HIT_RADIUS * 2.0))
+            }
+            Self::North => Rect::from_min_max(
+                pos2(rect.min.x - EDGE_HIT_MARGIN, rect.min.y - EDGE_HIT_MARGIN),
+                pos2(rect.max.x + EDGE_HIT_MARGIN, rect.min.y + EDGE_HIT_MARGIN),
+            ),
+            Self::South => Rect::from_min_max(
+                pos2(rect.min.x - EDGE_HIT_MARGIN, rect.max.y - EDGE_HIT_MARGIN),
+                pos2(rect.max.x + EDGE_HIT_MARGIN, rect.max.y + EDGE_HIT_MARGIN),
+            ),
+            Self::West => Rect::from_min_max(
+                pos2(rect.min.x - EDGE_HIT_MARGIN, rect.min.y - EDGE_HIT_MARGIN),
+                pos2(rect.min.x + EDGE_HIT_MARGIN, rect.max.y + EDGE_HIT_MARGIN),
+            ),
+            Self::East => Rect::from_min_max(
+                pos2(rect.max.x - EDGE_HIT_MARGIN, rect.min.y - EDGE_HIT_MARGIN),
+                pos2(rect.max.x + EDGE_HIT_MARGIN, rect.max.y + EDGE_HIT_MARGIN),
+            ),
+        }
+    }
+
     pub(super) fn cursor(self) -> CursorIcon {
         match self {
             Self::NorthWest | Self::SouthEast => CursorIcon::ResizeNwSe,
@@ -52,13 +77,6 @@ impl Handle {
             Self::East | Self::West => CursorIcon::ResizeHorizontal,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HitTest {
-    Handle(Handle),
-    Body,
-    Outside,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,85 +113,33 @@ impl SelectionState {
             )
     }
 
-    fn hit_test(&self, pos: Pos2) -> HitTest {
-        let Some(rect) = self.rect else {
-            return HitTest::Outside;
-        };
-
-        let corners = [
-            (Handle::NorthWest, rect.left_top()),
-            (Handle::NorthEast, rect.right_top()),
-            (Handle::SouthEast, rect.right_bottom()),
-            (Handle::SouthWest, rect.left_bottom()),
-        ];
-        for (handle, corner) in corners {
-            if (pos.x - corner.x).abs() <= CORNER_HIT_RADIUS
-                && (pos.y - corner.y).abs() <= CORNER_HIT_RADIUS
-            {
-                return HitTest::Handle(handle);
-            }
-        }
-
-        if pos.x >= rect.min.x - EDGE_HIT_MARGIN && pos.x <= rect.max.x + EDGE_HIT_MARGIN {
-            if (pos.y - rect.min.y).abs() <= EDGE_HIT_MARGIN {
-                return HitTest::Handle(Handle::North);
-            }
-            if (pos.y - rect.max.y).abs() <= EDGE_HIT_MARGIN {
-                return HitTest::Handle(Handle::South);
-            }
-        }
-
-        if pos.y >= rect.min.y - EDGE_HIT_MARGIN && pos.y <= rect.max.y + EDGE_HIT_MARGIN {
-            if (pos.x - rect.min.x).abs() <= EDGE_HIT_MARGIN {
-                return HitTest::Handle(Handle::West);
-            }
-            if (pos.x - rect.max.x).abs() <= EDGE_HIT_MARGIN {
-                return HitTest::Handle(Handle::East);
-            }
-        }
-
-        if rect.contains(pos) {
-            HitTest::Body
-        } else {
-            HitTest::Outside
-        }
-    }
-
-    pub(super) fn cursor_for(&self, pos: Option<Pos2>) -> CursorIcon {
-        match self.drag {
-            Some(DragMode::Creating { .. }) => CursorIcon::Crosshair,
-            Some(DragMode::Moving { .. }) => CursorIcon::Grabbing,
-            Some(DragMode::Resizing { handle, .. }) => handle.cursor(),
-            None => match pos.map(|p| self.hit_test(p)) {
-                Some(HitTest::Handle(handle)) => handle.cursor(),
-                Some(HitTest::Body) => CursorIcon::Grab,
-                _ => CursorIcon::Crosshair,
-            },
-        }
-    }
-
     pub(super) fn select(&mut self, rect: Rect) {
         self.rect = Some(rect);
         self.drag = None;
     }
 
-    pub(super) fn begin_drag(&mut self, pos: Pos2, bounds: Rect) {
+    pub(super) fn begin_create(&mut self, pos: Pos2, bounds: Rect) {
         let pos = clamp_pos(pos, bounds);
-        match (self.rect, self.hit_test(pos)) {
-            (Some(anchor), HitTest::Handle(handle)) => {
-                self.drag = Some(DragMode::Resizing { handle, anchor });
-            }
-            (Some(rect), HitTest::Body) => {
-                self.drag = Some(DragMode::Moving {
-                    offset: pos - rect.min,
-                    size: rect.size(),
-                });
-            }
-            _ => {
-                self.rect = Some(Rect::from_two_pos(pos, pos));
-                self.drag = Some(DragMode::Creating { anchor: pos });
-            }
-        }
+        self.rect = Some(Rect::from_two_pos(pos, pos));
+        self.drag = Some(DragMode::Creating { anchor: pos });
+    }
+
+    pub(super) fn begin_move(&mut self, pos: Pos2, bounds: Rect) {
+        let Some(rect) = self.rect else {
+            return;
+        };
+        let pos = clamp_pos(pos, bounds);
+        self.drag = Some(DragMode::Moving {
+            offset: pos - rect.min,
+            size: rect.size(),
+        });
+    }
+
+    pub(super) fn begin_resize(&mut self, handle: Handle) {
+        let Some(anchor) = self.rect else {
+            return;
+        };
+        self.drag = Some(DragMode::Resizing { handle, anchor });
     }
 
     pub(super) fn update_drag(&mut self, pos: Pos2, bounds: Rect) {
@@ -403,12 +369,12 @@ mod tests {
     fn resize_flips_across_opposite_edge_and_clamps() {
         let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
         let mut state = SelectionState::default();
-        state.begin_drag(pos2(100.0, 100.0), bounds);
+        state.begin_create(pos2(100.0, 100.0), bounds);
         state.update_drag(pos2(300.0, 250.0), bounds);
         state.end_drag();
 
         // Grab East edge and drag past West edge (x=100 -> x=40).
-        state.begin_drag(pos2(300.0, 175.0), bounds);
+        state.begin_resize(Handle::East);
         state.update_drag(pos2(40.0, 175.0), bounds);
         state.end_drag();
 
@@ -416,29 +382,5 @@ mod tests {
             state.rect(),
             Some(Rect::from_min_max(pos2(40.0, 100.0), pos2(100.0, 250.0)))
         );
-    }
-
-    #[test]
-    fn show_loupe_tracks_aiming_and_resize_states() {
-        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
-        let mut state = SelectionState::default();
-        assert!(state.show_loupe());
-
-        state.begin_drag(pos2(100.0, 100.0), bounds);
-        assert!(state.show_loupe());
-        state.update_drag(pos2(300.0, 250.0), bounds);
-        state.end_drag();
-        assert!(!state.show_loupe());
-
-        // Moving body hides loupe.
-        state.begin_drag(pos2(200.0, 175.0), bounds);
-        assert!(!state.show_loupe());
-        state.end_drag();
-
-        // Resizing handle shows loupe again.
-        state.begin_drag(pos2(300.0, 250.0), bounds);
-        assert!(state.show_loupe());
-        state.end_drag();
-        assert!(!state.show_loupe());
     }
 }

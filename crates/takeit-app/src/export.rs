@@ -26,6 +26,13 @@ pub fn copy_to_clipboard(image: &CapturedImage) -> Result<()> {
         .context("failed to copy screenshot to clipboard")
 }
 
+pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    let mut clipboard = Clipboard::new().context("failed to access system clipboard")?;
+    clipboard
+        .set_text(text)
+        .context("failed to copy OCR text to clipboard")
+}
+
 pub fn save_to_dir(image: &CapturedImage, dir: &Path, format: ImageFormat) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create screenshots folder {}", dir.display()))?;
