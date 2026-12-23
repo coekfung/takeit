@@ -20,8 +20,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_A, VK_C, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_A, VK_C, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
@@ -30,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, Interface, PCWSTR};
 
@@ -73,6 +74,7 @@ pub(crate) struct Pending {
     logical_size: (f32, f32),
     target: Option<D3d11Target>,
     output: Option<IDXGIOutput>,
+    cursor_icon: Cell<CursorIcon>,
     cursor: Cell<HCURSOR>,
 }
 
@@ -107,6 +109,7 @@ impl Pending {
             logical_size: (width as f32 / scale_factor, height as f32 / scale_factor),
             target: Some(target),
             output,
+            cursor_icon: Cell::new(CursorIcon::Crosshair),
             cursor: Cell::new(load_cursor(CursorIcon::Crosshair)),
         })
     }
@@ -139,7 +142,9 @@ impl Pending {
     }
 
     pub(crate) fn set_cursor(&self, icon: CursorIcon) {
-        self.cursor.set(load_cursor(icon));
+        if self.cursor_icon.replace(icon) != icon {
+            self.cursor.set(load_cursor(icon));
+        }
     }
 
     pub(crate) fn show(mut self, handler: Box<dyn OverlayHandler>) -> Window {
@@ -155,6 +160,7 @@ impl Pending {
             target,
             handler: RefCell::new(Some(handler)),
             tracking_mouse: Cell::new(false),
+            cursor_icon: Cell::new(self.cursor_icon.get()),
             cursor: Cell::new(self.cursor.get()),
             redraw_timer_armed: Cell::new(false),
             closed: Cell::new(false),
@@ -201,6 +207,10 @@ impl Window {
     pub(crate) fn request_redraw(&self) {
         unsafe { &*self.state }.request_redraw();
     }
+
+    pub(crate) fn waker(&self) -> Waker {
+        unsafe { &*self.state }.pacer.waker()
+    }
 }
 
 impl Drop for Window {
@@ -230,6 +240,7 @@ struct WindowState {
     target: Option<D3d11Target>,
     handler: RefCell<Option<Box<dyn OverlayHandler>>>,
     tracking_mouse: Cell<bool>,
+    cursor_icon: Cell<CursorIcon>,
     cursor: Cell<HCURSOR>,
     redraw_timer_armed: Cell<bool>,
     closed: Cell<bool>,
@@ -237,10 +248,22 @@ struct WindowState {
 
 impl WindowState {
     fn set_cursor(&self, icon: CursorIcon) {
-        let cursor = load_cursor(icon);
-        self.cursor.set(cursor);
-        if !self.closed.get() {
-            unsafe { SetCursor(Some(cursor)) };
+        if self.cursor_icon.replace(icon) != icon {
+            self.cursor.set(load_cursor(icon));
+        }
+        self.apply_cursor();
+    }
+
+    fn apply_cursor(&self) {
+        if self.closed.get() {
+            return;
+        }
+        let mut pt = POINT::default();
+        let over_window = unsafe { GetCapture() } == self.hwnd
+            || (unsafe { GetCursorPos(&mut pt) }.is_ok()
+                && unsafe { WindowFromPoint(pt) } == self.hwnd);
+        if over_window {
+            unsafe { SetCursor(Some(self.cursor.get())) };
         }
     }
 
@@ -256,8 +279,8 @@ impl WindowState {
             self.request_redraw();
             return;
         }
+        self.cancel_redraw_timer();
         if self.closed.get() {
-            self.cancel_redraw_timer();
             return;
         }
         let ms = delay.as_millis().min(i32::MAX as u128) as u32;
@@ -265,9 +288,8 @@ impl WindowState {
             self.request_redraw();
             return;
         }
-        if unsafe { SetTimer(Some(self.hwnd), REDRAW_TIMER_ID, ms, None) } != 0 {
-            self.redraw_timer_armed.set(true);
-        }
+        let armed = unsafe { SetTimer(Some(self.hwnd), REDRAW_TIMER_ID, ms, None) } != 0;
+        self.redraw_timer_armed.set(armed);
     }
 
     fn cancel_redraw_timer(&self) {
@@ -324,8 +346,24 @@ struct VsyncState {
     stopped: bool,
 }
 
-struct VsyncPacer {
+#[derive(Clone)]
+pub(crate) struct Waker {
     state: Arc<(Mutex<VsyncState>, Condvar)>,
+}
+
+impl Waker {
+    pub(crate) fn request_redraw(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut st = lock.lock().expect("vsync mutex poisoned");
+        if !st.armed && !st.stopped {
+            st.armed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+struct VsyncPacer {
+    waker: Waker,
 }
 
 impl VsyncPacer {
@@ -374,20 +412,21 @@ impl VsyncPacer {
                 }
             }
         });
-        Self { state }
-    }
-
-    fn request_redraw(&self) {
-        let (lock, cvar) = &*self.state;
-        let mut st = lock.lock().expect("vsync mutex poisoned");
-        if !st.armed && !st.stopped {
-            st.armed = true;
-            cvar.notify_one();
+        Self {
+            waker: Waker { state },
         }
     }
 
+    fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    fn request_redraw(&self) {
+        self.waker.request_redraw();
+    }
+
     fn stop(&self) {
-        let (lock, cvar) = &*self.state;
+        let (lock, cvar) = &*self.waker.state;
         let mut st = lock.lock().expect("vsync mutex poisoned");
         st.stopped = true;
         cvar.notify_one();
@@ -619,8 +658,29 @@ unsafe extern "system" fn wnd_proc(
             emit_button(state, lparam, MouseButton::Right, msg == WM_RBUTTONDOWN);
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_KEYUP => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let vk = wparam.0 as u16;
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_sys = matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP);
+            if vk == VK_SHIFT.0
+                || vk == VK_CONTROL.0
+                || vk == VK_MENU.0
+                || vk == VK_LWIN.0
+                || vk == VK_RWIN.0
+            {
+                let is_repeat = pressed && (lparam.0 & (1 << 30)) != 0;
+                if !is_repeat {
+                    state.dispatch_event(OverlayEvent::ModifiersChanged(current_modifiers()));
+                }
+                return if is_sys {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                } else {
+                    LRESULT(0)
+                };
+            }
+            if is_sys {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             let key = if vk == VK_ESCAPE.0 {
                 Key::Escape
             } else if vk == VK_RETURN.0 {
@@ -634,7 +694,7 @@ unsafe extern "system" fn wnd_proc(
             };
             state.dispatch_event(OverlayEvent::Key {
                 key,
-                pressed: msg == WM_KEYDOWN,
+                pressed,
                 modifiers: current_modifiers(),
             });
             LRESULT(0)

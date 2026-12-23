@@ -5,6 +5,7 @@ mod ui;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 compile_error!("takeit-capture currently supports macOS and Windows");
 
+use std::mem;
 use std::thread;
 use std::time::Duration;
 
@@ -42,14 +43,12 @@ pub struct PinRequest {
     pub region: PixelRect,
 }
 
-/// Event emitted by an active capture session.
+/// Terminal outcome of an active capture session.
 ///
-/// [`CaptureEvent::CopyText`] is non-terminal and keeps the overlay open.
-/// All other variants hide the overlay first; call [`CaptureHost::close`] on the main
+/// The overlay is hidden before this event is emitted; call [`CaptureHost::close`] on the main
 /// loop to release the overlay window.
 pub enum CaptureEvent {
     Copy(CapturedImage),
-    CopyText(String),
     Save(CapturedImage),
     Pin(PinRequest),
     Cancelled,
@@ -96,7 +95,11 @@ impl CaptureHost {
         }
     }
 
-    pub fn start(&mut self, on_event: impl FnMut(CaptureEvent) + 'static) -> Result<()> {
+    pub fn start(
+        &mut self,
+        on_finish: impl FnOnce(CaptureEvent) + 'static,
+        on_copy_text: impl FnMut(String) + 'static,
+    ) -> Result<()> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -127,7 +130,7 @@ impl CaptureHost {
         )?;
         let screenshot_tex = renderer.set_screenshot(screenshot)?;
 
-        let window = open_overlay(captured, renderer, screenshot_tex, on_event)?;
+        let window = open_overlay(captured, renderer, screenshot_tex, on_finish, on_copy_text)?;
         self.active = Some(window);
         trace!(id = display_id, "capture overlay opened");
         Ok(())
@@ -143,7 +146,8 @@ fn open_overlay(
     captured: CapturedMonitor,
     renderer: OverlayRenderer<NativeGpu>,
     screenshot_tex: egui::TextureId,
-    on_event: impl FnMut(CaptureEvent) + 'static,
+    on_finish: impl FnOnce(CaptureEvent) + 'static,
+    on_copy_text: impl FnMut(String) + 'static,
 ) -> Result<OverlayWindow> {
     let pending = PendingOverlay::new(captured.display_id, renderer.gpu())?;
     let egui_ctx = egui::Context::default();
@@ -154,15 +158,18 @@ fn open_overlay(
     });
     let mut session = SessionHandler {
         renderer,
-        egui_ctx,
+        egui_ctx: egui_ctx.clone(),
         egui_input: EguiInput::new(pending.logical_size(), pending.scale_factor()),
-        ui: OverlayUi::new(captured, screenshot_tex, on_event),
+        ui: OverlayUi::new(captured, screenshot_tex),
+        on_finish: Some(on_finish),
+        on_copy_text,
     };
 
     let output = session.egui_ctx.run_ui(session.egui_input.take(), |ui| {
-        session.ui.update(ui);
+        let _ = session.ui.update(ui);
     });
-    session.render(pending.target(), output, |icon| pending.set_cursor(icon))?;
+    let (_, result) = session.render(pending.target(), output, |icon| pending.set_cursor(icon));
+    result?;
 
     session.ui.start_fade_in();
     if let Some((x, y)) = pending.pointer_pos() {
@@ -171,24 +178,40 @@ fn open_overlay(
             .on_event(OverlayEvent::PointerMoved { x, y });
     }
     let overlay = pending.show(session);
+    let main_thread = thread::current().id();
+    let waker = overlay.waker();
+    egui_ctx.set_request_repaint_callback(move |_| {
+        if thread::current().id() != main_thread {
+            waker.request_redraw();
+        }
+    });
     overlay.request_redraw();
     Ok(overlay)
 }
 
-struct SessionHandler<F> {
+struct SessionHandler<F, C> {
     renderer: OverlayRenderer<NativeGpu>,
     egui_ctx: egui::Context,
     egui_input: EguiInput,
-    ui: OverlayUi<F>,
+    ui: OverlayUi,
+    on_finish: Option<F>,
+    on_copy_text: C,
 }
 
-impl<F> SessionHandler<F> {
+impl<F: FnOnce(CaptureEvent), C: FnMut(String)> SessionHandler<F, C> {
+    fn finish(&mut self, ctx: &OverlayControl<'_>, event: CaptureEvent) {
+        ctx.close();
+        if let Some(on_finish) = self.on_finish.take() {
+            on_finish(event);
+        }
+    }
+
     fn render(
         &mut self,
         target: &RenderTarget,
         output: egui::FullOutput,
         set_cursor: impl FnOnce(CursorIcon),
-    ) -> Result<Duration> {
+    ) -> (Duration, Result<()>) {
         let repaint_delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -202,35 +225,50 @@ impl<F> SessionHandler<F> {
                 .tessellate(output.shapes, output.pixels_per_point),
             textures_delta: output.textures_delta,
         };
-        self.renderer.render(target, frame)?;
-        Ok(repaint_delay)
+        let result = self.renderer.render(target, frame);
+        (repaint_delay, result)
     }
 }
 
-impl<F: FnMut(CaptureEvent)> OverlayHandler for SessionHandler<F> {
+impl<F: FnOnce(CaptureEvent), C: FnMut(String)> OverlayHandler for SessionHandler<F, C> {
     fn on_event(&mut self, ctx: &OverlayControl<'_>, event: OverlayEvent) {
+        if self.on_finish.is_none() {
+            return;
+        }
         if !self.egui_input.on_event(event) {
-            ctx.close();
-            self.ui.cancel();
+            let cancelled = self.ui.cancel();
+            self.finish(ctx, cancelled);
             return;
         }
         ctx.request_redraw();
     }
 
     fn on_redraw(&mut self, ctx: &OverlayControl<'_>, target: &RenderTarget) {
-        let output = self.egui_ctx.run_ui(self.egui_input.take(), |ui| {
-            self.ui.update(ui);
-        });
-        if self.ui.is_finished() {
-            ctx.close();
-            output.drop_without_applying_deltas();
+        if self.on_finish.is_none() {
             return;
         }
-        match self.render(target, output, |icon| ctx.set_cursor(icon)) {
-            Ok(delay) if delay.is_zero() => ctx.request_redraw(),
-            Ok(delay) if delay < Duration::MAX => ctx.request_redraw_after(delay),
-            Ok(_) => {}
-            Err(err) => error!("overlay render failed: {err:#}"),
+        let mut finished = None;
+        let mut output = self.egui_ctx.run_ui(self.egui_input.take(), |ui| {
+            finished = self.ui.update(ui);
+        });
+        for command in mem::take(&mut output.platform_output.commands) {
+            if let egui::OutputCommand::CopyText(text) = command {
+                (self.on_copy_text)(text);
+            }
+        }
+        if let Some(event) = finished {
+            output.drop_without_applying_deltas();
+            self.finish(ctx, event);
+            return;
+        }
+        let (delay, result) = self.render(target, output, |icon| ctx.set_cursor(icon));
+        if let Err(err) = result {
+            error!("overlay render failed: {err:#}");
+        }
+        if delay.is_zero() {
+            ctx.request_redraw();
+        } else if delay < Duration::MAX {
+            ctx.request_redraw_after(delay);
         }
     }
 }

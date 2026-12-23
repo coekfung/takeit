@@ -2,8 +2,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use egui::emath::RectTransform;
-use egui::{Color32, CornerRadius, Pos2, Rect, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Ui, vec2};
 use takeit_ocr::{NormRect, OcrDocument, TextSelection};
 use tracing::{trace, warn};
 
@@ -14,11 +13,11 @@ const HIT_PAD_X_PT: f32 = 3.0;
 const HIT_PAD_Y_PT: f32 = 2.0;
 const COPY_FLASH_SECS: f64 = 0.18;
 const COPIED_PILL_SECS: f64 = 0.65;
-const EMPTY_PILL_SECS: f64 = 1.2;
-const OCR_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const NOTICE_PILL_SECS: f64 = 1.2;
 
 const SELECTION_RGB: (u8, u8, u8) = (14, 165, 233);
 const LINE_TINT_ALPHA: u8 = 28;
+const LINE_HOVER_TINT_ALPHA: u8 = 52;
 const SELECTION_BASE_ALPHA: f32 = 96.0;
 const SELECTION_FLASH_ALPHA: f32 = 168.0;
 
@@ -29,105 +28,162 @@ pub(super) enum OcrStatus {
     Ready,
     Copied,
     NoText,
+    Failed,
 }
 
 #[derive(Default)]
-pub(super) struct OcrOverlay {
-    active_region: Option<PixelRect>,
-    pending_rx: Option<Receiver<OcrDocument>>,
-    doc: Option<OcrDocument>,
-    selection: Option<TextSelection>,
-    selecting: bool,
-    copied_at: Option<f64>,
-    empty_pill_until: Option<f64>,
+pub(super) enum OcrOverlay {
+    #[default]
+    Idle,
+    Pending {
+        region: PixelRect,
+        rx: Receiver<Option<OcrDocument>>,
+    },
+    Ready {
+        region: PixelRect,
+        doc: OcrDocument,
+        selection: Option<TextSelection>,
+        selecting: bool,
+        copied_at: Option<f64>,
+    },
+    Notice {
+        region: PixelRect,
+        failed: bool,
+        until: f64,
+    },
 }
 
 impl OcrOverlay {
+    fn region(&self) -> Option<PixelRect> {
+        match *self {
+            Self::Idle => None,
+            Self::Pending { region, .. }
+            | Self::Ready { region, .. }
+            | Self::Notice { region, .. } => Some(region),
+        }
+    }
+
     pub(super) fn poll(&mut self, ui: &Ui) {
-        let Some(rx) = &self.pending_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(doc) => {
-                self.pending_rx = None;
-                if doc.is_empty() {
-                    self.active_region = None;
-                    self.doc = None;
-                    self.empty_pill_until = Some(ui.input(|i| i.time) + EMPTY_PILL_SECS);
-                } else {
-                    self.doc = Some(doc);
-                    self.empty_pill_until = None;
+        let now = ui.input(|i| i.time);
+        if let Self::Pending { region, rx } = self {
+            let region = *region;
+            match rx.try_recv() {
+                Ok(Some(doc)) => {
+                    *self = if doc.is_empty() {
+                        Self::Notice {
+                            region,
+                            failed: false,
+                            until: now + NOTICE_PILL_SECS,
+                        }
+                    } else {
+                        Self::Ready {
+                            region,
+                            doc,
+                            selection: None,
+                            selecting: false,
+                            copied_at: None,
+                        }
+                    };
+                }
+                Ok(None) => {
+                    *self = Self::Notice {
+                        region,
+                        failed: true,
+                        until: now + NOTICE_PILL_SECS,
+                    };
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    warn!("OCR worker thread disconnected");
+                    *self = Self::Notice {
+                        region,
+                        failed: true,
+                        until: now + NOTICE_PILL_SECS,
+                    };
                 }
             }
-            Err(TryRecvError::Empty) => {
-                ui.request_repaint_after(OCR_POLL_INTERVAL);
+        }
+
+        match self {
+            Self::Ready { copied_at, .. } => {
+                if let Some(at) = *copied_at {
+                    let remaining = COPIED_PILL_SECS - (now - at);
+                    if remaining > 0.0 {
+                        ui.request_repaint_after(Duration::from_secs_f64(remaining));
+                    } else {
+                        *copied_at = None;
+                    }
+                }
             }
-            Err(TryRecvError::Disconnected) => {
-                self.pending_rx = None;
-                self.active_region = None;
+            Self::Notice { until, .. } => {
+                let remaining = *until - now;
+                if remaining > 0.0 {
+                    ui.request_repaint_after(Duration::from_secs_f64(remaining));
+                } else {
+                    *self = Self::Idle;
+                }
             }
+            _ => {}
         }
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.pending_rx.is_some() || self.doc.is_some()
+        !matches!(self, Self::Idle)
     }
 
-    pub(super) fn status(&mut self, ui: &Ui) -> OcrStatus {
-        let now = ui.input(|i| i.time);
-        if let Some(at) = self.copied_at {
-            let remaining = COPIED_PILL_SECS - (now - at);
-            if remaining > 0.0 {
-                ui.request_repaint_after(Duration::from_secs_f64(remaining));
-                return OcrStatus::Copied;
-            }
-            self.copied_at = None;
-        }
-        if self.pending_rx.is_some() {
-            return OcrStatus::Pending;
-        }
-        if self.doc.is_some() {
-            return OcrStatus::Ready;
-        }
-        if let Some(until) = self.empty_pill_until {
-            let remaining = until - now;
-            if remaining > 0.0 {
-                ui.request_repaint_after(Duration::from_secs_f64(remaining));
-                return OcrStatus::NoText;
-            }
-            self.empty_pill_until = None;
-        }
-        OcrStatus::None
+    pub(super) fn is_enabled(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Ready { .. })
     }
 
-    pub(super) fn clear(&mut self) {
-        self.active_region = None;
-        self.pending_rx = None;
-        self.doc = None;
-        self.selection = None;
-        self.selecting = false;
-        self.copied_at = None;
-        self.empty_pill_until = None;
-    }
-
-    pub(super) fn clear_selection(&mut self) {
-        self.selection = None;
-        self.selecting = false;
-        self.copied_at = None;
+    pub(super) fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
     }
 
     pub(super) fn is_selecting(&self) -> bool {
-        self.selecting
+        matches!(
+            self,
+            Self::Ready {
+                selecting: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        matches!(self, Self::Ready { selection: Some(sel), .. } if !sel.is_empty())
+    }
+
+    pub(super) fn status(&self) -> OcrStatus {
+        match self {
+            Self::Idle => OcrStatus::None,
+            Self::Pending { .. } => OcrStatus::Pending,
+            Self::Ready {
+                copied_at: Some(_), ..
+            } => OcrStatus::Copied,
+            Self::Ready {
+                copied_at: None, ..
+            } => OcrStatus::Ready,
+            Self::Notice { failed: false, .. } => OcrStatus::NoText,
+            Self::Notice { failed: true, .. } => OcrStatus::Failed,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::Idle;
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.set_selection(|_| None);
     }
 
     pub(super) fn invalidate_if_changed(&mut self, region: PixelRect) {
-        if self.active_region.is_some_and(|active| active != region) {
+        if self.region().is_some_and(|active| active != region) {
             self.clear();
         }
     }
 
     pub(super) fn toggle(&mut self, ui: &Ui, region: PixelRect, captured: &CapturedMonitor) {
-        if self.is_active() && self.active_region == Some(region) {
+        if self.is_enabled() && self.region() == Some(region) {
             self.clear();
             ui.request_repaint();
             return;
@@ -138,17 +194,25 @@ impl OcrOverlay {
             Ok(image) => image,
             Err(err) => {
                 warn!("failed to crop selection for OCR: {err:#}");
+                let now = ui.input(|i| i.time);
+                *self = Self::Notice {
+                    region,
+                    failed: true,
+                    until: now + NOTICE_PILL_SECS,
+                };
+                ui.request_repaint();
                 return;
             }
         };
         let (tx, rx) = mpsc::channel();
-        self.active_region = Some(region);
-        self.pending_rx = Some(rx);
+        *self = Self::Pending { region, rx };
         ui.request_repaint();
+
+        let ctx = ui.ctx().clone();
         thread::spawn(move || {
             let t0 = Instant::now();
-            let doc = match takeit_ocr::recognize(image.width, image.height, &image.rgba) {
-                Ok(doc) => {
+            let result = takeit_ocr::recognize(image.width, image.height, &image.rgba)
+                .inspect(|doc| {
                     trace!(
                         width = image.width,
                         height = image.height,
@@ -156,114 +220,153 @@ impl OcrOverlay {
                         elapsed_ms = t0.elapsed().as_millis(),
                         "OCR completed"
                     );
-                    doc
-                }
-                Err(err) => {
-                    warn!("OCR recognition failed: {err:#}");
-                    OcrDocument::default()
-                }
-            };
-            let _ = tx.send(doc);
+                })
+                .inspect_err(|err| warn!("OCR recognition failed: {err:#}"))
+                .ok();
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
         });
     }
 
-    pub(super) fn hit_test(&self, pos: Pos2, sel_rect: Rect) -> bool {
-        let Some(doc) = &self.doc else {
-            return false;
+    pub(super) fn hovered_line(&self, pos: Pos2, sel_rect: Rect) -> Option<usize> {
+        let Self::Ready { doc, .. } = self else {
+            return None;
         };
-        let Some((nx, ny, pad_x, pad_y)) = to_norm(pos, sel_rect) else {
-            return false;
-        };
-        doc.hit_test(nx, ny, pad_x, pad_y)
+        let (nx, ny, pad_x, pad_y) = to_norm(pos, sel_rect)?;
+        doc.line_index_at(nx, ny, pad_x, pad_y)
     }
 
-    /// Double-click selects a word, triple-click a line, and a single click clears the selection.
-    pub(super) fn click(&mut self, pos: Pos2, sel_rect: Rect, clicks: u8) {
-        self.selection = self.doc.as_ref().zip(to_norm(pos, sel_rect)).and_then(
-            |(doc, (nx, ny, pad_x, pad_y))| match clicks {
-                2 => doc.word_selection_at(nx, ny, pad_x, pad_y),
-                3 => doc.line_selection_at(nx, ny, pad_x, pad_y),
-                _ => None,
-            },
-        );
-        self.selecting = false;
-        self.copied_at = None;
+    pub(super) fn select_word_at(&mut self, pos: Pos2, sel_rect: Rect) {
+        self.set_selection(|doc| {
+            let (nx, ny, pad_x, pad_y) = to_norm(pos, sel_rect)?;
+            doc.word_selection_at(nx, ny, pad_x, pad_y)
+        });
     }
 
-    pub(super) fn begin_drag(&mut self, pos: Pos2, sel_rect: Rect) -> bool {
-        let Some(doc) = &self.doc else {
-            return false;
-        };
-        let Some((nx, ny, pad_x, pad_y)) = to_norm(pos, sel_rect) else {
-            return false;
-        };
-        if !doc.hit_test(nx, ny, pad_x, pad_y) {
-            return false;
+    pub(super) fn select_line_at(&mut self, pos: Pos2, sel_rect: Rect) {
+        self.set_selection(|doc| {
+            let (nx, ny, pad_x, pad_y) = to_norm(pos, sel_rect)?;
+            doc.line_selection_at(nx, ny, pad_x, pad_y)
+        });
+    }
+
+    pub(super) fn select_all(&mut self) {
+        self.set_selection(OcrDocument::select_all);
+    }
+
+    fn set_selection(&mut self, pick: impl FnOnce(&OcrDocument) -> Option<TextSelection>) {
+        if let Self::Ready {
+            doc,
+            selection,
+            selecting,
+            copied_at,
+            ..
+        } = self
+        {
+            *selection = pick(doc);
+            *selecting = false;
+            *copied_at = None;
         }
-        let Some(cursor) = doc.cursor_at(nx, ny) else {
-            return false;
-        };
-        self.selection = Some(TextSelection::new(cursor, cursor));
-        self.selecting = true;
-        self.copied_at = None;
-        true
     }
 
-    pub(super) fn update_drag(&mut self, pos: Pos2, sel_rect: Rect) {
-        if !self.selecting {
-            return;
-        }
-        let Some(doc) = &self.doc else {
+    pub(super) fn begin_drag(&mut self, pos: Pos2, sel_rect: Rect) {
+        let Self::Ready {
+            doc,
+            selection,
+            selecting,
+            copied_at,
+            ..
+        } = self
+        else {
             return;
         };
         let Some((nx, ny, _, _)) = to_norm(pos, sel_rect) else {
             return;
         };
-        if let (Some(sel), Some(focus)) = (self.selection.as_mut(), doc.cursor_at(nx, ny)) {
+        let Some(cursor) = doc.cursor_at(nx, ny) else {
+            return;
+        };
+        *selection = Some(TextSelection::new(cursor, cursor));
+        *selecting = true;
+        *copied_at = None;
+    }
+
+    pub(super) fn update_drag(&mut self, pos: Pos2, sel_rect: Rect) {
+        let Self::Ready {
+            doc,
+            selection,
+            selecting: true,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let Some((nx, ny, _, _)) = to_norm(pos, sel_rect) else {
+            return;
+        };
+        if let (Some(sel), Some(focus)) = (selection.as_mut(), doc.cursor_at(nx, ny)) {
             sel.focus = focus;
         }
     }
 
     pub(super) fn end_drag(&mut self) {
-        self.selecting = false;
-        if self.selection.is_some_and(TextSelection::is_empty) {
-            self.selection = None;
+        if let Self::Ready {
+            selection,
+            selecting,
+            ..
+        } = self
+        {
+            *selecting = false;
+            if selection.is_some_and(TextSelection::is_empty) {
+                *selection = None;
+            }
         }
-    }
-
-    pub(super) fn select_all(&mut self) -> bool {
-        let Some(doc) = &self.doc else {
-            return false;
-        };
-        self.selection = doc.select_all();
-        self.selecting = false;
-        self.copied_at = None;
-        self.selection.is_some()
     }
 
     pub(super) fn selected_text(&self) -> Option<String> {
-        let doc = self.doc.as_ref()?;
-        let sel = self.selection?;
-        let text = doc.selected_text(sel);
+        let Self::Ready {
+            doc,
+            selection: Some(sel),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let text = doc.selected_text(*sel);
         (!text.is_empty()).then_some(text)
     }
 
-    pub(super) fn trigger_copy_flash(&mut self, now: f64) {
-        self.copied_at = Some(now);
+    pub(super) fn trigger_copy_flash(&mut self, ui: &Ui) {
+        if let Self::Ready { copied_at, .. } = self {
+            *copied_at = Some(ui.input(|i| i.time));
+            ui.request_repaint();
+        }
     }
 
-    pub(super) fn draw(&mut self, ui: &Ui, sel_rect: Rect) {
-        let Some(doc) = &self.doc else {
+    pub(super) fn draw(&self, ui: &Ui, sel_rect: Rect, hovered_line: Option<usize>) {
+        let Self::Ready {
+            doc,
+            selection,
+            copied_at,
+            ..
+        } = self
+        else {
             return;
         };
         let (r, g, b) = SELECTION_RGB;
-        let tint = Color32::from_rgba_unmultiplied(r, g, b, LINE_TINT_ALPHA);
         let painter = ui.painter();
-        for line in &doc.lines {
+        for (idx, line) in doc.lines.iter().enumerate() {
+            let alpha = if hovered_line == Some(idx) {
+                LINE_HOVER_TINT_ALPHA
+            } else {
+                LINE_TINT_ALPHA
+            };
+            let tint = Color32::from_rgba_unmultiplied(r, g, b, alpha);
             painter.rect_filled(from_norm(line.rect, sel_rect), CornerRadius::same(2), tint);
         }
 
-        let Some(sel) = self.selection else {
+        let Some(sel) = *selection else {
             return;
         };
         if sel.is_empty() {
@@ -271,9 +374,9 @@ impl OcrOverlay {
         }
 
         let now = ui.input(|i| i.time);
-        let alpha = match self.copied_at {
+        let alpha = match *copied_at {
             Some(at) if now - at < COPY_FLASH_SECS => {
-                let t = (1.0 - (now - at) / COPY_FLASH_SECS) as f32;
+                let t = (1.0 - (now - at).max(0.0) / COPY_FLASH_SECS) as f32;
                 ui.request_repaint();
                 SELECTION_BASE_ALPHA + (SELECTION_FLASH_ALPHA - SELECTION_BASE_ALPHA) * t
             }
@@ -287,27 +390,39 @@ impl OcrOverlay {
 
     #[cfg(test)]
     pub(super) fn set_doc_for_test(&mut self, region: PixelRect, doc: OcrDocument) {
-        self.clear();
-        self.active_region = Some(region);
-        self.doc = (!doc.is_empty()).then_some(doc);
+        *self = if doc.is_empty() {
+            Self::Idle
+        } else {
+            Self::Ready {
+                region,
+                doc,
+                selection: None,
+                selecting: false,
+                copied_at: None,
+            }
+        };
     }
-}
-
-fn norm_to_screen(sel_rect: Rect) -> RectTransform {
-    RectTransform::from_to(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)), sel_rect)
 }
 
 fn to_norm(pos: Pos2, sel_rect: Rect) -> Option<(f32, f32, f32, f32)> {
-    if sel_rect.width() <= 0.0 || sel_rect.height() <= 0.0 {
+    let w = sel_rect.width();
+    let h = sel_rect.height();
+    if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let from_screen = norm_to_screen(sel_rect).inverse();
-    let p = from_screen.transform_pos(pos);
-    let pad = vec2(HIT_PAD_X_PT, HIT_PAD_Y_PT) * from_screen.scale();
-    Some((p.x, p.y, pad.x, pad.y))
+    Some((
+        (pos.x - sel_rect.min.x) / w,
+        (pos.y - sel_rect.min.y) / h,
+        HIT_PAD_X_PT / w,
+        HIT_PAD_Y_PT / h,
+    ))
 }
 
 fn from_norm(r: NormRect, sel_rect: Rect) -> Rect {
-    norm_to_screen(sel_rect)
-        .transform_rect(Rect::from_min_size(pos2(r.x, r.y), vec2(r.width, r.height)))
+    let w = sel_rect.width();
+    let h = sel_rect.height();
+    Rect::from_min_size(
+        sel_rect.min + vec2(r.x * w, r.y * h),
+        vec2(r.width * w, r.height * h),
+    )
 }

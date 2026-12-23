@@ -66,6 +66,7 @@ pub enum CursorIcon {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OverlayEvent {
     Focused(bool),
+    ModifiersChanged(Modifiers),
     PointerMoved {
         x: f32,
         y: f32,
@@ -159,6 +160,20 @@ impl PendingOverlay {
     }
 }
 
+/// Thread-safe handle to request a redraw on a live [`OverlayWindow`] from any thread.
+///
+/// Becomes a no-op once the overlay is closed or dropped.
+#[derive(Clone)]
+pub struct OverlayWaker {
+    inner: platform::Waker,
+}
+
+impl OverlayWaker {
+    pub fn request_redraw(&self) {
+        self.inner.request_redraw();
+    }
+}
+
 /// Live transient fullscreen overlay window attached to the caller's main-thread event loop.
 ///
 /// Dropping `OverlayWindow` hides the window, stops VSync, releases the render target,
@@ -182,5 +197,11 @@ impl OverlayWindow {
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
+    }
+
+    pub fn waker(&self) -> OverlayWaker {
+        OverlayWaker {
+            inner: self.inner.waker(),
+        }
     }
 }

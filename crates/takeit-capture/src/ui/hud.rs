@@ -26,120 +26,110 @@ const PILL_SEP_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 
 const OCR_PENDING_COLOR: Color32 = Color32::from_rgb(161, 161, 170);
 const OCR_READY_COLOR: Color32 = Color32::from_rgb(56, 189, 248);
 const OCR_COPIED_COLOR: Color32 = Color32::from_rgb(74, 222, 128);
+const OCR_FAILED_COLOR: Color32 = Color32::from_rgb(248, 113, 113);
 
 const BTN_SIZE: Vec2 = vec2(34.0, 28.0);
 const TOOLBAR_MARGIN: f32 = 8.0;
 const TOOLBAR_DEFAULT_HEIGHT: f32 = 36.0;
 
-impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
-    pub(super) fn draw_hud(&mut self, ui: &mut Ui, dim_opacity: f32) {
+impl OverlayUi {
+    pub(super) fn draw_hud(&mut self, ui: &mut Ui, dim_opacity: f32) -> Option<CaptureEvent> {
         let bounds = ui.max_rect();
-        let canvas = ui.interact(
-            bounds,
-            ui.make_persistent_id("canvas"),
-            Sense::click_and_drag(),
-        );
+        if self.phase == Phase::Hidden {
+            ui.set_cursor_icon(CursorIcon::Crosshair);
+        }
 
-        if self.phase == Phase::Active
-            && self.selection.rect().is_none()
-            && canvas.clicked_by(PointerButton::Primary)
-            && let Some(pos) = ui
-                .input(|i| i.pointer.press_origin())
-                .or_else(|| canvas.interact_pointer_pos())
-            && let Some((win_rect, _)) = self.window_at(pos, bounds)
-        {
-            self.selection.select(win_rect);
-        }
-        if canvas.clicked_by(PointerButton::Primary)
-            && let Some(pos) = canvas.interact_pointer_pos()
-        {
-            match self.selection.rect() {
-                Some(sel_rect) if !self.selection.is_on_handle(pos) => {
-                    let clicks = if canvas.triple_clicked() {
-                        3
-                    } else if canvas.double_clicked() {
-                        2
-                    } else {
-                        1
-                    };
-                    self.ocr.click(pos, sel_rect, clicks);
-                }
-                _ => self.ocr.clear_selection(),
-            }
-        }
-        if canvas.drag_started_by(PointerButton::Primary)
-            && !self.selection.is_dragging()
-            && !self.ocr.is_selecting()
-            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
-        {
-            let started_text = self.selection.rect().is_some_and(|sel_rect| {
-                !self.selection.is_on_handle(pos) && self.ocr.begin_drag(pos, sel_rect)
-            });
-            if !started_text {
-                self.ocr.clear_selection();
-                self.selection.begin_drag(pos, bounds);
-            }
-        }
-        if canvas.dragged_by(PointerButton::Primary)
-            && let Some(pos) = canvas.interact_pointer_pos()
-        {
-            if self.ocr.is_selecting() {
-                if let Some(sel_rect) = self.selection.rect() {
-                    self.ocr.update_drag(pos, sel_rect);
-                }
-            } else if self.selection.is_dragging() {
-                self.selection.update_drag(pos, bounds);
-            }
-        }
-        if canvas.drag_stopped() {
-            if self.ocr.is_selecting() {
-                if let (Some(pos), Some(sel_rect)) =
-                    (canvas.interact_pointer_pos(), self.selection.rect())
+        // Layer 1: fullscreen backdrop (window click / new crop drag / outside click).
+        let backdrop = ui
+            .interact(
+                bounds,
+                ui.make_persistent_id("backdrop"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_and_drag_cursor(CursorIcon::Crosshair);
+
+        if backdrop.clicked_by(PointerButton::Primary) {
+            if self.selection.rect().is_none() {
+                if self.phase == Phase::Active
+                    && let Some(pos) = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| backdrop.interact_pointer_pos())
+                    && let Some((win_rect, _)) = self.window_at(pos, bounds)
                 {
-                    self.ocr.update_drag(pos, sel_rect);
+                    self.selection.select(win_rect);
                 }
-                self.ocr.end_drag();
-            } else if self.selection.is_dragging() {
-                if let Some(pos) = canvas.interact_pointer_pos() {
-                    self.selection.update_drag(pos, bounds);
+            } else {
+                self.ocr.clear_selection();
+            }
+        }
+        if backdrop.drag_started_by(PointerButton::Primary)
+            && let Some(origin) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| backdrop.interact_pointer_pos())
+        {
+            self.ocr.clear();
+            self.selection.begin_create(origin, bounds);
+        }
+        self.track_selection_drag(&backdrop, bounds);
+
+        // Layer 2: interior of selection (OCR text surface OR crop move body, mutually exclusive).
+        let mut hovered_line = None;
+        if let Some(sel_rect) = self.selection.rect() {
+            if self.ocr.is_ready() {
+                hovered_line = self.interact_ocr_surface(ui, sel_rect);
+            } else {
+                let body = ui.interact(
+                    sel_rect,
+                    ui.make_persistent_id("selection_body"),
+                    Sense::DRAG,
+                );
+                if body.dragged_by(PointerButton::Primary) {
+                    ui.set_cursor_icon(CursorIcon::Grabbing);
+                } else if body.hovered() {
+                    ui.set_cursor_icon(CursorIcon::Grab);
                 }
-                self.selection.end_drag();
+                if body.drag_started_by(PointerButton::Primary)
+                    && let Some(origin) = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or_else(|| body.interact_pointer_pos())
+                {
+                    self.selection.begin_move(origin, bounds);
+                }
+                self.track_selection_drag(&body, bounds);
+            }
+        }
+
+        // Layer 3: 8 resize handles (4 edge strips then 4 corner squares, Sense::DRAG).
+        if let Some(sel_rect) = self.selection.rect() {
+            for handle in Handle::ALL {
+                let resp = ui
+                    .interact(
+                        handle.hit_rect(sel_rect),
+                        ui.make_persistent_id(("handle", handle)),
+                        Sense::DRAG,
+                    )
+                    .on_hover_and_drag_cursor(handle.cursor());
+                if resp.drag_started_by(PointerButton::Primary) {
+                    self.selection.begin_resize(handle);
+                }
+                self.track_selection_drag(&resp, bounds);
             }
         }
 
         let rect = self.selection.rect();
-        if rect.is_some() {
-            if !self.selection.is_dragging()
-                && let Some(px) = self.selection.pixel_rect(
-                    bounds,
-                    self.captured.pixel_width,
-                    self.captured.pixel_height,
-                )
-            {
-                self.ocr.invalidate_if_changed(px);
-            }
-        } else {
+        let pixel_rect = self.selection.pixel_rect(
+            bounds,
+            self.captured.pixel_width,
+            self.captured.pixel_height,
+        );
+        if let Some(px) = pixel_rect {
+            self.ocr.invalidate_if_changed(px);
+        } else if rect.is_none() {
             self.ocr.clear();
         }
 
-        if canvas.hovered() || canvas.dragged() || ui.input(|i| i.pointer.hover_pos().is_none()) {
-            let hover_pos = canvas.hover_pos();
-            let cursor = if self.ocr.is_selecting() {
-                CursorIcon::Text
-            } else if let (Some(sel_rect), Some(pos)) = (rect, hover_pos)
-                && !self.selection.is_dragging()
-                && !self.selection.is_on_handle(pos)
-                && self.ocr.hit_test(pos, sel_rect)
-            {
-                CursorIcon::Text
-            } else {
-                self.selection.cursor_for(hover_pos)
-            };
-            ui.set_cursor_icon(cursor);
-        }
-
         let hovered_window = if rect.is_none() && self.phase == Phase::Active {
-            canvas
+            backdrop
                 .hover_pos()
                 .and_then(|pos| self.window_at(pos, bounds))
         } else {
@@ -151,25 +141,23 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
             rect.or_else(|| hovered_window.map(|(r, _)| r)),
             dim_opacity,
         );
+
+        let mut event = None;
         if let Some(sel_rect) = rect {
             let ocr_status = if !self.selection.is_dragging() {
-                self.ocr.draw(ui, sel_rect);
-                self.ocr.status(ui)
+                self.ocr.draw(ui, sel_rect, hovered_line);
+                self.ocr.status()
             } else {
                 OcrStatus::None
             };
             let painter = ui.painter();
             draw_selection_chrome(painter, sel_rect);
-            if let Some(px) = self.selection.pixel_rect(
-                bounds,
-                self.captured.pixel_width,
-                self.captured.pixel_height,
-            ) {
+            if let Some(px) = pixel_rect {
                 draw_size_pill(painter, bounds, sel_rect, px.width, px.height, ocr_status);
             }
             if !self.selection.is_dragging() {
                 let toolbar_id = ui.make_persistent_id("overlay_toolbar");
-                self.show_toolbar(ui, toolbar_id, sel_rect, bounds);
+                event = self.show_toolbar(ui, toolbar_id, sel_rect, pixel_rect, bounds);
             }
         } else if let Some((win_rect, win_px)) = hovered_window {
             let painter = ui.painter();
@@ -190,7 +178,8 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
         }
         if self.phase == Phase::Active
             && self.selection.show_loupe()
-            && let Some(pos) = canvas.interact_pointer_pos().or_else(|| canvas.hover_pos())
+            && let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
         {
             loupe::draw(
                 ui,
@@ -200,6 +189,82 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
                 self.screenshot_tex,
             );
         }
+        event
+    }
+
+    fn track_selection_drag(&mut self, resp: &egui::Response, bounds: Rect) {
+        if resp.dragged_by(PointerButton::Primary)
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            self.selection.update_drag(pos, bounds);
+        }
+        if resp.drag_stopped() && self.selection.is_dragging() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                self.selection.update_drag(pos, bounds);
+            }
+            self.selection.end_drag();
+        }
+    }
+
+    fn interact_ocr_surface(&mut self, ui: &Ui, sel_rect: Rect) -> Option<usize> {
+        let ocr_surface = ui.interact(
+            sel_rect,
+            ui.make_persistent_id("ocr_surface"),
+            Sense::click_and_drag(),
+        );
+        let (primary_pressed, primary_down, press_origin, pointer_pos) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let pos = ocr_surface.interact_pointer_pos().or(pointer_pos);
+
+        if ocr_surface.triple_clicked_by(PointerButton::Primary) {
+            if let Some(pos) = pos {
+                self.ocr.select_line_at(pos, sel_rect);
+            }
+        } else if ocr_surface.double_clicked_by(PointerButton::Primary) {
+            if let Some(pos) = pos {
+                self.ocr.select_word_at(pos, sel_rect);
+            }
+        } else if ocr_surface.is_pointer_button_down_on() && primary_down {
+            if primary_pressed {
+                if let Some(origin) = press_origin.or(pos) {
+                    self.ocr.begin_drag(origin, sel_rect);
+                }
+                if let Some(pos) = pos {
+                    self.ocr.update_drag(pos, sel_rect);
+                }
+            } else if self.ocr.is_selecting()
+                && let Some(pos) = pos
+            {
+                self.ocr.update_drag(pos, sel_rect);
+            }
+        } else if self.ocr.is_selecting() {
+            if let Some(pos) = pos {
+                self.ocr.update_drag(pos, sel_rect);
+            }
+            self.ocr.end_drag();
+        } else if ocr_surface.clicked_by(PointerButton::Primary) {
+            self.ocr.clear_selection();
+        }
+
+        let hovered_line = if !self.ocr.is_selecting() {
+            ocr_surface
+                .hover_pos()
+                .and_then(|pos| self.ocr.hovered_line(pos, sel_rect))
+        } else {
+            None
+        };
+        if self.ocr.is_selecting() || hovered_line.is_some() {
+            ui.set_cursor_icon(CursorIcon::Text);
+        } else if ocr_surface.hovered() {
+            ui.set_cursor_icon(CursorIcon::Default);
+        }
+        hovered_line
     }
 
     fn window_at(&self, pos: Pos2, bounds: Rect) -> Option<(Rect, PixelRect)> {
@@ -219,7 +284,14 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
         Some((win_rect, win_px))
     }
 
-    fn show_toolbar(&mut self, ui: &Ui, id: Id, sel: Rect, bounds: Rect) {
+    fn show_toolbar(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        sel: Rect,
+        pixel_rect: Option<PixelRect>,
+        bounds: Rect,
+    ) -> Option<CaptureEvent> {
         let toolbar_h = ui
             .memory(|m| m.area_rect(id))
             .map_or(TOOLBAR_DEFAULT_HEIGHT, |r| r.height());
@@ -241,6 +313,7 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
                 )
             };
 
+        let mut event = None;
         Area::new(id)
             .fixed_pos(anchor)
             .pivot(pivot)
@@ -260,12 +333,9 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
                             if icon_button(ui, true, false, draw_cancel_icon).clicked() {
                                 self.begin_cancel(ui);
                             }
-                            if icon_button(ui, false, self.ocr.is_active(), draw_ocr_icon).clicked()
-                                && let Some(region) = self.selection.pixel_rect(
-                                    bounds,
-                                    self.captured.pixel_width,
-                                    self.captured.pixel_height,
-                                )
+                            if icon_button(ui, false, self.ocr.is_enabled(), draw_ocr_icon)
+                                .clicked()
+                                && let Some(region) = pixel_rect
                             {
                                 self.ocr.toggle(ui, region, &self.captured);
                             }
@@ -273,24 +343,31 @@ impl<F: FnMut(CaptureEvent)> OverlayUi<F> {
                                 let display_id = self.captured.display_id;
                                 let source_size =
                                     (self.captured.pixel_width, self.captured.pixel_height);
-                                self.finish_crop(bounds, |image, region| {
+                                event = Some(self.finish_crop(bounds, |image, region| {
                                     CaptureEvent::Pin(PinRequest {
                                         image,
                                         display_id,
                                         source_size,
                                         region,
                                     })
-                                });
+                                }));
                             }
                             if icon_button(ui, false, false, draw_save_icon).clicked() {
-                                self.finish_crop(bounds, |image, _| CaptureEvent::Save(image));
+                                event = Some(
+                                    self.finish_crop(bounds, |image, _| CaptureEvent::Save(image)),
+                                );
                             }
-                            if icon_button(ui, false, false, draw_copy_icon).clicked() {
-                                self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image));
+                            if icon_button(ui, false, false, draw_copy_icon).clicked()
+                                && !self.copy_selected_text(ui)
+                            {
+                                event = Some(
+                                    self.finish_crop(bounds, |image, _| CaptureEvent::Copy(image)),
+                                );
                             }
                         });
                     });
             });
+        event
     }
 }
 
@@ -383,6 +460,7 @@ fn draw_size_pill(
         OcrStatus::Ready => Some(("OCR", OCR_READY_COLOR)),
         OcrStatus::Copied => Some(("Copied", OCR_COPIED_COLOR)),
         OcrStatus::NoText => Some(("No text", OCR_PENDING_COLOR)),
+        OcrStatus::Failed => Some(("OCR failed", OCR_FAILED_COLOR)),
     } {
         job.append(
             " | ",

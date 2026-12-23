@@ -154,7 +154,10 @@ impl App {
         let capture_proxy = proxy.clone();
         if let Err(err) = self
             .capture
-            .start(move |event| capture_proxy.send_event(AppEvent::Capture(event)))
+            .start(
+                move |event| capture_proxy.send_event(AppEvent::Capture(event)),
+                |text| copy_text(&text),
+            )
             .context("failed to start capture")
         {
             error!("{err:#}");
@@ -162,16 +165,12 @@ impl App {
     }
 
     fn handle_capture(&mut self, proxy: &EventProxy<AppEvent>, event: CaptureEvent) {
-        if let CaptureEvent::CopyText(text) = event {
-            copy_text(&text);
-            return;
-        }
         self.capture.close();
         match event {
             CaptureEvent::Copy(image) => copy_image(&image, None),
             CaptureEvent::Save(image) => self.save_image(&image, None),
             CaptureEvent::Pin(pin) => self.open_pin(proxy, pin),
-            CaptureEvent::Cancelled | CaptureEvent::CopyText(_) => {}
+            CaptureEvent::Cancelled => {}
         }
     }
 

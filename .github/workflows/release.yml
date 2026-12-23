@@ -87,6 +87,7 @@ jobs:
           if [ "${BUNDLE_OCR}" = "true" ]; then
             test -f dist/TakeIt.app/Contents/Resources/models/det.onnx
             test -f dist/TakeIt.app/Contents/Resources/models/rec.onnx
+            test -f dist/TakeIt.app/Contents/Resources/models/THIRD_PARTY_LICENSES.txt
           else
             test ! -e dist/TakeIt.app/Contents/Resources/models
           fi
@@ -98,6 +99,8 @@ jobs:
       - name: Package Windows NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          BUNDLE_OCR: ${{ matrix.bundle_ocr }}
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
             choco install nsis --no-progress -y
@@ -110,8 +113,24 @@ jobs:
           Get-ChildItem -Path dist -Filter '*.exe' -Recurse |
             Where-Object { $_.FullName -notmatch '\\\.cargo-packager\\' } |
             Copy-Item -Destination artifacts/
-          if ((Get-ChildItem artifacts).Count -eq 0) {
+          $installers = Get-ChildItem -Path artifacts -Filter '*.exe'
+          if ($installers.Count -eq 0) {
             throw "No Windows installer was produced under dist/"
+          }
+          if ($env:BUNDLE_OCR -eq 'true') {
+            $sevenZipCmd = Get-Command 7z -ErrorAction SilentlyContinue
+            $sevenZip = if ($sevenZipCmd) { $sevenZipCmd.Source } else { 'C:\Program Files\7-Zip\7z.exe' }
+            foreach ($installer in $installers) {
+              $listing = & $sevenZip l -slt $installer.FullName
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to inspect NSIS installer $($installer.Name)"
+              }
+              foreach ($file in @('det.onnx', 'rec.onnx', 'THIRD_PARTY_LICENSES.txt')) {
+                if (-not ($listing | Select-String -Pattern "Path = (.*[/\\])?models[/\\]$([regex]::Escape($file))$")) {
+                  throw "Missing bundled models/$file in $($installer.Name)"
+                }
+              }
+            }
           }
       - uses: actions/upload-artifact@v7
         with:

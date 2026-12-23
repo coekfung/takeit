@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Top-left normalized bounding box in `[0.0, 1.0]` relative to the recognized image.
@@ -59,23 +61,6 @@ impl OcrLine {
     pub fn char_count(&self) -> usize {
         self.char_rects.len()
     }
-
-    fn slice_chars(&self, start: usize, end: usize) -> &str {
-        if start >= end {
-            return "";
-        }
-        let mut iter = self.text.char_indices();
-        let byte_start = iter.nth(start).map_or(self.text.len(), |(idx, _)| idx);
-        let byte_end = if end >= self.char_rects.len() {
-            self.text.len()
-        } else {
-            self.text
-                .char_indices()
-                .nth(end)
-                .map_or(self.text.len(), |(idx, _)| idx)
-        };
-        &self.text[byte_start..byte_end]
-    }
 }
 
 /// Caret slot between characters (`col` in `0..=line.char_count()`).
@@ -119,16 +104,20 @@ impl OcrDocument {
         self.lines.is_empty()
     }
 
-    pub fn hit_test(&self, nx: f32, ny: f32, pad_x: f32, pad_y: f32) -> bool {
-        self.line_index_at(nx, ny, pad_x, pad_y).is_some()
+    pub fn line_index_at(&self, nx: f32, ny: f32, pad_x: f32, pad_y: f32) -> Option<usize> {
+        best_line(
+            self.lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.rect.contains_padded(nx, ny, pad_x, pad_y)),
+            nx,
+            ny,
+        )
     }
 
     /// Find the closest caret slot to `(nx, ny)` in reading order for drag selection.
     pub fn cursor_at(&self, nx: f32, ny: f32) -> Option<TextCursor> {
-        if self.lines.is_empty() {
-            return None;
-        }
-        let line_idx = self.nearest_line(nx, ny)?;
+        let line_idx = best_line(self.lines.iter().enumerate(), nx, ny)?;
         let col = col_at_x(&self.lines[line_idx], nx);
         Some(TextCursor {
             line: line_idx,
@@ -222,8 +211,12 @@ impl OcrDocument {
             return String::new();
         }
         let (start, end) = sel.ordered();
+        if start.line >= self.lines.len() {
+            return String::new();
+        }
         let last_line = end.line.min(self.lines.len() - 1);
         let mut out = String::new();
+        let mut prev_line: Option<&OcrLine> = None;
         for (idx, line) in self
             .lines
             .iter()
@@ -242,10 +235,14 @@ impl OcrDocument {
                 line.char_count()
             };
             if from < to {
-                if !out.is_empty() {
-                    out.push('\n');
+                let mut chars = line.text.chars().skip(from).take(to - from).peekable();
+                if let Some(&first_ch) = chars.peek() {
+                    if let Some(prev) = prev_line {
+                        out.push_str(line_separator(prev, &out, line, first_ch));
+                    }
+                    out.extend(chars);
+                    prev_line = Some(line);
                 }
-                out.push_str(line.slice_chars(from, to));
             }
         }
         out
@@ -257,6 +254,9 @@ impl OcrDocument {
             return Vec::new();
         }
         let (start, end) = sel.ordered();
+        if start.line >= self.lines.len() {
+            return Vec::new();
+        }
         let last_line = end.line.min(self.lines.len() - 1);
         let mut rects = Vec::with_capacity(last_line - start.line + 1);
         for (idx, line) in self
@@ -295,48 +295,65 @@ impl OcrDocument {
         }
         rects
     }
+}
 
-    fn line_index_at(&self, nx: f32, ny: f32, pad_x: f32, pad_y: f32) -> Option<usize> {
-        self.lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.rect.contains_padded(nx, ny, pad_x, pad_y))
-            .min_by(|(_, a), (_, b)| {
-                let da = (a.rect.center_y() - ny).abs();
-                let db = (b.rect.center_y() - ny).abs();
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i)
+fn line_distance(rect: NormRect, nx: f32, ny: f32) -> [f32; 4] {
+    [
+        (rect.y - ny).max(ny - rect.bottom()).max(0.0),
+        (rect.x - nx).max(nx - rect.right()).max(0.0),
+        (rect.center_y() - ny).abs(),
+        (rect.center_x() - nx).abs(),
+    ]
+}
+
+fn cmp_key(a: [f32; 4], b: [f32; 4]) -> Ordering {
+    a.into_iter()
+        .zip(b)
+        .find_map(|(x, y)| match x.total_cmp(&y) {
+            Ordering::Equal => None,
+            ord => Some(ord),
+        })
+        .unwrap_or(Ordering::Equal)
+}
+
+fn best_line<'a>(
+    candidates: impl Iterator<Item = (usize, &'a OcrLine)> + Clone,
+    nx: f32,
+    ny: f32,
+) -> Option<usize> {
+    let (best_idx, best) = candidates.clone().min_by(|(_, a), (_, b)| {
+        cmp_key(line_distance(a.rect, nx, ny), line_distance(b.rect, nx, ny))
+    })?;
+    candidates
+        .filter(|(_, line)| same_visual_row(best.rect, line.rect))
+        .min_by(|(_, a), (_, b)| {
+            let [dy_a, dx_a, cy_a, cx_a] = line_distance(a.rect, nx, ny);
+            let [dy_b, dx_b, cy_b, cx_b] = line_distance(b.rect, nx, ny);
+            cmp_key([dx_a, dy_a, cy_a, cx_a], [dx_b, dy_b, cy_b, cx_b])
+        })
+        .map(|(idx, _)| idx)
+        .or(Some(best_idx))
+}
+
+fn same_visual_row(a: NormRect, b: NormRect) -> bool {
+    let overlap = a.bottom().min(b.bottom()) - a.y.max(b.y);
+    let min_h = a.height.min(b.height).max(1e-5);
+    overlap >= min_h * 0.5 && (a.center_y() - b.center_y()).abs() <= min_h * 0.5
+}
+
+fn line_separator(prev: &OcrLine, prev_text: &str, next: &OcrLine, first_ch: char) -> &'static str {
+    if !same_visual_row(prev.rect, next.rect) || next.rect.center_x() < prev.rect.center_x() {
+        return "\n";
     }
-
-    fn nearest_line(&self, nx: f32, ny: f32) -> Option<usize> {
-        let mut best: Option<(usize, f32, f32)> = None;
-        for (idx, line) in self.lines.iter().enumerate() {
-            let dy = if ny < line.rect.y {
-                line.rect.y - ny
-            } else if ny > line.rect.bottom() {
-                ny - line.rect.bottom()
-            } else {
-                0.0
-            };
-            let dx = if nx < line.rect.x {
-                line.rect.x - nx
-            } else if nx > line.rect.right() {
-                nx - line.rect.right()
-            } else {
-                0.0
-            };
-            let replace = match best {
-                None => true,
-                Some((_, best_dy, best_dx)) => {
-                    dy < best_dy - 1e-4 || ((dy - best_dy).abs() <= 1e-4 && dx < best_dx)
-                }
-            };
-            if replace {
-                best = Some((idx, dy, dx));
-            }
-        }
-        best.map(|(idx, _, _)| idx)
+    if prev_text
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace)
+        || first_ch.is_whitespace()
+    {
+        ""
+    } else {
+        " "
     }
 }
 
@@ -347,22 +364,6 @@ fn col_at_x(line: &OcrLine, nx: f32) -> usize {
         }
     }
     line.char_rects.len()
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn interpolate_char_rects(rect: NormRect, count: usize) -> Vec<NormRect> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let step = rect.width / count as f32;
-    (0..count)
-        .map(|i| NormRect {
-            x: rect.x + step * i as f32,
-            y: rect.y,
-            width: step,
-            height: rect.height,
-        })
-        .collect()
 }
 
 /// Sort recognized lines top-to-bottom, ordering horizontally aligned lines left-to-right.
@@ -378,21 +379,14 @@ pub(crate) fn sort_lines_reading_order(lines: &mut [OcrLine]) {
     });
 
     let mut band_start = 0;
-    let mut band_top = lines[0].rect.y;
-    let mut band_bottom = lines[0].rect.bottom();
+    let mut anchor = lines[0].rect;
 
     for i in 1..lines.len() {
         let r = lines[i].rect;
-        let overlap = band_bottom.min(r.bottom()) - band_top.max(r.y);
-        let min_h = (band_bottom - band_top).min(r.height).max(1e-5);
-        if overlap >= min_h * 0.5 {
-            band_top = band_top.min(r.y);
-            band_bottom = band_bottom.max(r.bottom());
-        } else {
+        if !same_visual_row(anchor, r) {
             lines[band_start..i].sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
             band_start = i;
-            band_top = r.y;
-            band_bottom = r.bottom();
+            anchor = r;
         }
     }
     lines[band_start..].sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
@@ -409,24 +403,20 @@ mod tests {
             width: w,
             height: h,
         };
-        let char_rects = interpolate_char_rects(rect, text.chars().count());
+        let count = text.chars().count();
+        let step = w / count.max(1) as f32;
+        let char_rects = (0..count)
+            .map(|i| NormRect {
+                x: x + step * i as f32,
+                width: step,
+                ..rect
+            })
+            .collect();
         OcrLine {
             text: text.to_string(),
             rect,
             char_rects,
         }
-    }
-
-    #[test]
-    fn reading_order_groups_visual_rows_left_to_right() {
-        let mut lines = vec![
-            make_line("bottom", 0.1, 0.6, 0.3, 0.1),
-            make_line("right", 0.5, 0.12, 0.3, 0.1),
-            make_line("left", 0.1, 0.10, 0.3, 0.1),
-        ];
-        sort_lines_reading_order(&mut lines);
-        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(texts, vec!["left", "right", "bottom"]);
     }
 
     #[test]
@@ -450,6 +440,13 @@ mod tests {
 
         let rev = TextSelection::new(sel.focus, sel.anchor);
         assert_eq!(doc.selected_text(rev), "world\n你好");
+
+        let oob = TextSelection::new(
+            TextCursor { line: 3, col: 0 },
+            TextCursor { line: 4, col: 2 },
+        );
+        assert!(doc.selection_rects(oob).is_empty());
+        assert!(doc.selected_text(oob).is_empty());
     }
 
     #[test]
@@ -464,5 +461,62 @@ mod tests {
 
         let line = doc.line_selection_at(0.35, 0.25, 0.01, 0.01).unwrap();
         assert_eq!(doc.selected_text(line), "use OcrEngine 中文");
+    }
+
+    #[test]
+    fn reading_order_does_not_chain_staggered_or_tall_rows() {
+        let mut staggered = vec![
+            make_line("r1l", 0.1, 0.14, 0.3, 0.10),
+            make_line("r1r", 0.5, 0.10, 0.3, 0.10),
+            make_line("r2l", 0.1, 0.19, 0.3, 0.10),
+            make_line("r2r", 0.5, 0.23, 0.3, 0.10),
+        ];
+        sort_lines_reading_order(&mut staggered);
+        let texts: Vec<&str> = staggered.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["r1l", "r1r", "r2l", "r2r"]);
+
+        let mut tall = vec![
+            make_line("logo", 0.05, 0.10, 0.2, 0.35),
+            make_line("top", 0.40, 0.10, 0.3, 0.10),
+            make_line("mid", 0.40, 0.23, 0.3, 0.10),
+            make_line("bot", 0.40, 0.35, 0.3, 0.10),
+        ];
+        sort_lines_reading_order(&mut tall);
+        let tall_texts: Vec<&str> = tall.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(tall_texts, vec!["top", "logo", "mid", "bot"]);
+    }
+
+    #[test]
+    fn selected_text_joins_same_row_lines_with_space() {
+        let doc = OcrDocument {
+            lines: vec![
+                make_line("Hello", 0.10, 0.10, 0.20, 0.08),
+                make_line("world", 0.34, 0.11, 0.20, 0.08),
+                make_line("取消", 0.10, 0.30, 0.16, 0.08),
+                make_line("确定", 0.30, 0.30, 0.16, 0.08),
+            ],
+        };
+        let all = doc.select_all().unwrap();
+        assert_eq!(doc.selected_text(all), "Hello world\n取消 确定");
+    }
+
+    #[test]
+    fn hit_test_and_cursor_at_agree_in_padded_margins() {
+        let doc = OcrDocument {
+            lines: vec![
+                make_line("left", 0.10, 0.10, 0.20, 0.10),
+                make_line("right", 0.31, 0.11, 0.20, 0.10),
+            ],
+        };
+        let pad_x = 0.02;
+        let pad_y = 0.02;
+
+        // Inside `right` within `pad_x` of `left` (whose center_y is closer to ny=0.15).
+        assert_eq!(doc.line_index_at(0.315, 0.15, pad_x, pad_y), Some(1));
+        assert_eq!(doc.cursor_at(0.315, 0.15).map(|c| c.line), Some(1));
+
+        // Just above `right` within `pad_y`, while vertically inside `left`.
+        assert_eq!(doc.line_index_at(0.40, 0.105, pad_x, pad_y), Some(1));
+        assert_eq!(doc.cursor_at(0.40, 0.105).map(|c| c.line), Some(1));
     }
 }

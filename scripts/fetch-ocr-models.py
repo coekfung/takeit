@@ -91,14 +91,15 @@ def fetch_one(dest: Path, filename: str, expected_sha256: str, urls: list[str]) 
 def main() -> None:
     if len(sys.argv) > 2:
         raise SystemExit(f"usage: {sys.argv[0]} [dest_dir]")
+    if not LICENSE_SRC.is_file():
+        raise SystemExit(f"missing required license file: {LICENSE_SRC}")
     dest = Path(sys.argv[1]) if len(sys.argv) == 2 else default_dest()
     dest.mkdir(parents=True, exist_ok=True)
 
     for filename, expected_sha256, urls in MODELS:
         fetch_one(dest, filename, expected_sha256, urls)
 
-    if LICENSE_SRC.is_file():
-        shutil.copy2(LICENSE_SRC, dest / LICENSE_SRC.name)
+    shutil.copy2(LICENSE_SRC, dest / LICENSE_SRC.name)
 
 
 if __name__ == "__main__":

@@ -12,17 +12,10 @@ use objc2_vision::{
     VNRequestTextRecognitionLevel,
 };
 
-use crate::document::interpolate_char_rects;
-use crate::{NormRect, OcrBackend, OcrLine};
+use crate::{NormRect, OcrLine};
 
-/// macOS Vision.framework OCR backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct VisionOcr;
-
-impl OcrBackend for VisionOcr {
-    fn recognize_lines(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Vec<OcrLine>> {
-        autoreleasepool(|_| recognize_in_pool(width, height, rgba))
-    }
+pub(crate) fn recognize_lines(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<OcrLine>> {
+    autoreleasepool(|_| recognize_in_pool(width, height, rgba))
 }
 
 fn recognize_in_pool(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<OcrLine>> {
@@ -79,52 +72,46 @@ fn extract_char_rects(
     text: &str,
     line_rect: NormRect,
 ) -> Vec<NormRect> {
-    let count = text.chars().count();
-    let fallback = interpolate_char_rects(line_rect, count);
-    let mut rects = Vec::with_capacity(count);
-    let mut has_exact = Vec::with_capacity(count);
+    let mut exact = Vec::with_capacity(text.chars().count());
     let mut utf16_offset = 0;
 
-    for (idx, ch) in text.chars().enumerate() {
+    for ch in text.chars() {
         let len16 = ch.len_utf16();
-        let exact =
+        let rect =
             unsafe { candidate.boundingBoxForRange_error(NSRange::new(utf16_offset, len16)) }
                 .ok()
                 .map(|box_obs| vision_rect_to_norm(unsafe { box_obs.boundingBox() }))
                 .filter(|r| r.width > 0.0 && r.height > 0.0);
-        has_exact.push(exact.is_some());
-        rects.push(exact.unwrap_or(fallback[idx]));
+        exact.push(rect);
         utf16_offset += len16;
     }
-    subdivide_shared_char_rects(&mut rects);
-    for i in 1..rects.len().saturating_sub(1) {
-        if !has_exact[i] && has_exact[i - 1] && has_exact[i + 1] {
-            let left = rects[i - 1].right();
-            let right = rects[i + 1].x;
-            if right >= left {
-                rects[i] = NormRect::from_edges(left, line_rect.y, right, line_rect.bottom());
-            }
-        }
-    }
-    rects
+    finalize_char_rects(&exact, line_rect)
 }
 
-/// Subdivide consecutive characters that share an identical word-level bounding box
-/// (Vision `boundingBoxForRange` on Latin tokens) into per-character slices.
-fn subdivide_shared_char_rects(rects: &mut [NormRect]) {
+/// Subdivide consecutive exact characters sharing a word-level bounding box, then
+/// monotonically interpolate maximal unboxed runs between neighbor bounds or line edges.
+fn finalize_char_rects(exact: &[Option<NormRect>], line_rect: NormRect) -> Vec<NormRect> {
+    let len = exact.len();
+    let mut rects: Vec<NormRect> = exact.iter().map(|r| r.unwrap_or(line_rect)).collect();
+
     let mut i = 0;
-    while i < rects.len() {
+    while i < len {
+        if exact[i].is_none() {
+            i += 1;
+            continue;
+        }
         let base = rects[i];
         let mut end = i + 1;
-        while end < rects.len()
+        while end < len
+            && exact[end].is_some()
             && (rects[end].x - base.x).abs() < 1e-4
             && (rects[end].width - base.width).abs() < 1e-4
         {
             end += 1;
         }
-        let len = end - i;
-        if len > 1 {
-            let step = base.width / len as f32;
+        let run_len = end - i;
+        if run_len > 1 {
+            let step = base.width / run_len as f32;
             for (k, r) in rects[i..end].iter_mut().enumerate() {
                 r.x = base.x + step * k as f32;
                 r.width = step;
@@ -132,6 +119,51 @@ fn subdivide_shared_char_rects(rects: &mut [NormRect]) {
         }
         i = end;
     }
+
+    let mut s = 0;
+    while s < len {
+        if exact[s].is_some() {
+            s += 1;
+            continue;
+        }
+        let mut e = s + 1;
+        while e < len && exact[e].is_none() {
+            e += 1;
+        }
+        let (left, right) = match (s > 0, e < len) {
+            (true, true) => {
+                let l = rects[s - 1].right();
+                let r = rects[e].x;
+                if r >= l {
+                    (l, r)
+                } else {
+                    let m = (l + r) * 0.5;
+                    (m, m)
+                }
+            }
+            (false, true) => {
+                let r = rects[e].x;
+                (line_rect.x.min(r), r)
+            }
+            (true, false) => {
+                let l = rects[s - 1].right();
+                (l, line_rect.right().max(l))
+            }
+            (false, false) => (line_rect.x, line_rect.right()),
+        };
+        let span = NormRect::from_edges(left, line_rect.y, right, line_rect.bottom());
+        let step = span.width / (e - s) as f32;
+        for (k, r) in rects[s..e].iter_mut().enumerate() {
+            *r = NormRect {
+                x: span.x + step * k as f32,
+                width: step,
+                ..span
+            };
+        }
+        s = e;
+    }
+
+    rects
 }
 
 fn vision_rect_to_norm(r: CGRect) -> NormRect {
@@ -174,34 +206,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subdivide_shared_char_rects_splits_word_level_runs() {
-        let word_a = NormRect {
+    fn finalize_char_rects_splits_shared_runs_and_interpolates_gaps() {
+        let line_rect = NormRect {
             x: 0.0,
+            y: 0.1,
+            width: 1.0,
+            height: 0.1,
+        };
+        let word_a = NormRect {
+            x: 0.2,
             y: 0.1,
             width: 0.3,
             height: 0.1,
         };
-        let space = NormRect {
-            x: 0.3,
-            y: 0.1,
-            width: 0.05,
-            height: 0.1,
-        };
         let word_b = NormRect {
-            x: 0.35,
+            x: 0.7,
             y: 0.1,
             width: 0.2,
             height: 0.1,
         };
-        let mut rects = vec![word_a, word_a, word_a, space, word_b, word_b];
-        subdivide_shared_char_rects(&mut rects);
+        // Leading run (2), word_a (3), multi-char interior gap (2), word_b (2), trailing run (2).
+        let exact = vec![
+            None,
+            None,
+            Some(word_a),
+            Some(word_a),
+            Some(word_a),
+            None,
+            None,
+            Some(word_b),
+            Some(word_b),
+            None,
+            None,
+        ];
+        let rects = finalize_char_rects(&exact, line_rect);
 
         assert!((rects[0].x - 0.0).abs() < 1e-5);
-        assert!((rects[0].width - 0.1).abs() < 1e-5);
+        assert!((rects[1].x - 0.1).abs() < 1e-5);
         assert!((rects[2].x - 0.2).abs() < 1e-5);
-        assert!((rects[3].x - 0.3).abs() < 1e-5);
-        assert!((rects[3].width - 0.05).abs() < 1e-5);
-        assert!((rects[4].x - 0.35).abs() < 1e-5);
-        assert!((rects[5].x - 0.45).abs() < 1e-5);
+        assert!((rects[2].width - 0.1).abs() < 1e-5);
+        assert!((rects[4].x - 0.4).abs() < 1e-5);
+        assert!((rects[5].x - 0.5).abs() < 1e-5);
+        assert!((rects[5].width - 0.1).abs() < 1e-5);
+        assert!((rects[6].x - 0.6).abs() < 1e-5);
+        assert!((rects[7].x - 0.7).abs() < 1e-5);
+        assert!((rects[8].x - 0.8).abs() < 1e-5);
+        assert!((rects[9].x - 0.9).abs() < 1e-5);
+        assert!((rects[10].x - 0.95).abs() < 1e-5);
+
+        for w in rects.windows(2) {
+            assert!(w[0].center_x() <= w[1].center_x());
+        }
+
+        // Overlapping neighbors around an unboxed gap stay monotonic at their midpoint.
+        let left = NormRect {
+            x: 0.1,
+            width: 0.32,
+            ..line_rect
+        };
+        let right = NormRect {
+            x: 0.38,
+            width: 0.3,
+            ..line_rect
+        };
+        let overlap = finalize_char_rects(&[Some(left), None, None, Some(right)], line_rect);
+        assert!((overlap[1].x - 0.40).abs() < 1e-5);
+        assert!((overlap[2].x - 0.40).abs() < 1e-5);
+        for w in overlap.windows(2) {
+            assert!(w[0].center_x() <= w[1].center_x());
+        }
     }
 }
