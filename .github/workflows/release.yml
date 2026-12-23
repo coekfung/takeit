@@ -83,7 +83,7 @@ jobs:
           DMG_SUFFIX: ${{ matrix.dmg_suffix }}
           BUNDLE_OCR: ${{ matrix.bundle_ocr }}
         run: |
-          cargo packager --release --packages takeit-app --formats app --binaries-dir target/release --out-dir dist
+          cargo packager --release --packages takeit-app --formats app --binaries-dir "${PWD}/target/release" --out-dir "${PWD}/dist"
           if [ "${BUNDLE_OCR}" = "true" ]; then
             test -f dist/TakeIt.app/Contents/Resources/models/det.onnx
             test -f dist/TakeIt.app/Contents/Resources/models/rec.onnx
@@ -108,7 +108,7 @@ jobs:
           if (Test-Path 'C:\Program Files (x86)\NSIS') {
             $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
           }
-          cargo packager --release --packages takeit-app --formats nsis --binaries-dir target/release --out-dir dist
+          cargo packager --release --packages takeit-app --formats nsis --binaries-dir (Join-Path $PWD 'target/release') --out-dir (Join-Path $PWD 'dist')
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Get-ChildItem -Path dist -Filter '*.exe' -Recurse |
             Where-Object { $_.FullName -notmatch '\\\.cargo-packager\\' } |
