@@ -3,7 +3,7 @@ name = "takeit-overlay"
 version = "0.1.0"
 edition = "2024"
 description = "Transient fullscreen overlay window abstraction for TakeIt"
-license = "MIT"
+license-file.workspace = true
 
 [features]
 egui = ["dep:egui"]

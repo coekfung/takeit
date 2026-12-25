@@ -3,7 +3,7 @@ name = "takeit-app"
 version.workspace = true
 edition.workspace = true
 description = "Lightweight cross-platform screenshot utility"
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "takeit"
@@ -77,7 +77,10 @@ icons = [
     "../../packaging/icons/icon.ico",
     "../../packaging/icons/icon.png",
 ]
-resources = [{ src = "../../packaging/models/*", target = "models" }]
+resources = [
+    { src = "../../LICENSE", target = "LICENSE.txt" },
+    { src = "../../packaging/models/*", target = "models" },
+]
 
 [package.metadata.packager.macos]
 background-app = true

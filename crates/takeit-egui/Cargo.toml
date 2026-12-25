@@ -3,7 +3,7 @@ name = "takeit-egui"
 version = "0.1.0"
 edition = "2024"
 description = "Minimal egui renderer on top of takeit-gfx"
-license = "MIT"
+license-file.workspace = true
 
 [dependencies]
 anyhow = "1"

@@ -21,4 +21,4 @@ Open **Open Config Folder** from the tray menu to edit `config.toml` (save direc
 
 ## License
 
-[MIT](LICENSE)
+TakeIt is available under your choice of [AGPL-3.0-only or MITNC-1.0](LICENSE).

@@ -3,7 +3,7 @@ name = "takeit-pin"
 version = "0.1.0"
 edition = "2024"
 description = "Native floating pin windows for TakeIt"
-license = "MIT"
+license-file.workspace = true
 
 [dependencies]
 anyhow = "1"

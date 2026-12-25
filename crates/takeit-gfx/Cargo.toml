@@ -3,7 +3,7 @@ name = "takeit-gfx"
 version = "0.1.0"
 edition = "2024"
 description = "Minimal Metal and D3D11 rendering backend for TakeIt"
-license = "MIT"
+license-file.workspace = true
 
 [features]
 default = ["runtime"]

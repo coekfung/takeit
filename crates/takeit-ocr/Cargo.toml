@@ -3,7 +3,7 @@ name = "takeit-ocr"
 version = "0.1.0"
 edition = "2024"
 description = "OCR and text selection engine for TakeIt"
-license = "MIT"
+license-file.workspace = true
 
 [features]
 default = []

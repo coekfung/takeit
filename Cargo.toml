@@ -14,7 +14,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [profile.release]
 strip = "symbols"
